@@ -1,0 +1,203 @@
+@import "tailwindcss";
+
+:root {
+  /* Paper & Natural Ink Neutrals (Never pure black) */
+  --paper-ivory: #FBF8F1;
+  --paper-wash: #F5EFE3;
+  --paper-parchment: #EFE6D5;
+  --ink-umber: #2F2721;
+  --ink-walnut: #5A4E43;
+  --ink-pencil: #6B5E52;
+  --rule-pencil: #D9CFC0;
+
+  /* Mineral Watercolor Pigments */
+  --sky-light: #D5E2EA;
+  --sky-mid: #8FAEC2;
+  --sky-deep: #4E748C;
+
+  --slate-light: #CBD3D8;
+  --slate-mid: #6E818F;
+  --slate-deep: #455866;
+
+  --sage-light: #DCE4D9;
+  --sage-mid: #8FA68E;
+  --sage-deep: #567056;
+
+  --butter-light: #FAF0C8;
+  --butter-mid: #F2DF9F;
+  --butter-deep: #C9A449;
+
+  --terracotta-light: #ECC9B9;
+  --terracotta-mid: #C47557;
+  --terracotta-deep: #9E5338;
+
+  --earth-light: #D6C3AE;
+  --earth-mid: #9C8269;
+  --earth-deep: #6B5340;
+
+  /* System-Native Editorial Typography (Zero external font files) */
+  --font-serif: 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', Palatino, Georgia, 'Times New Roman', serif;
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+
+  /* Motion */
+  --ease-pigment: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@layer base {
+  html {
+    background-color: var(--paper-ivory);
+    color: var(--ink-umber);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--paper-ivory);
+    color: var(--ink-umber);
+    overflow-x: hidden;
+  }
+
+  ::selection {
+    background-color: rgba(143, 174, 194, 0.28);
+    color: var(--ink-umber);
+  }
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+}
+
+.font-almanac-sans {
+  font-family: var(--font-sans);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+/* Feathered tapering pencil horizon rule */
+.pencil-rule {
+  height: 1px;
+  width: 100%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(90, 78, 67, 0.22) 14%,
+    rgba(90, 78, 67, 0.28) 50%,
+    rgba(90, 78, 67, 0.22) 86%,
+    transparent 100%
+  );
+}
+
+/* Soft irregular paper-edge masks for watercolor illustrations */
+.wash-mask-panoramic {
+  -webkit-mask-image: radial-gradient(
+    ellipse 86% 84% at 50% 49%,
+    #000000 58%,
+    rgba(0, 0, 0, 0.72) 78%,
+    transparent 99%
+  );
+  mask-image: radial-gradient(
+    ellipse 86% 84% at 50% 49%,
+    #000000 58%,
+    rgba(0, 0, 0, 0.72) 78%,
+    transparent 99%
+  );
+}
+
+.wash-mask-center {
+  -webkit-mask-image: radial-gradient(
+    ellipse 64% 82% at 50% 50%,
+    #000000 46%,
+    rgba(0, 0, 0, 0.65) 70%,
+    transparent 94%
+  );
+  mask-image: radial-gradient(
+    ellipse 64% 82% at 50% 50%,
+    #000000 46%,
+    rgba(0, 0, 0, 0.65) 70%,
+    transparent 94%
+  );
+}
+
+/* Subtle organic pigment wash hover / active bleed */
+.pigment-underline {
+  position: relative;
+}
+
+.pigment-underline::after {
+  content: '';
+  position: absolute;
+  left: -4px;
+  right: -4px;
+  bottom: 2px;
+  height: 7px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    rgba(196, 117, 87, 0.14),
+    rgba(242, 223, 159, 0.34),
+    rgba(143, 174, 194, 0.18)
+  );
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 180ms var(--ease-pigment);
+  pointer-events: none;
+  z-index: -1;
+}
+
+.pigment-underline[data-active='true']::after,
+.pigment-underline:hover::after {
+  transform: scaleX(1);
+}
+
+/* Ambient compositor-only wash drift */
+@keyframes watercolorDrift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(10px, -6px, 0) scale(1.02);
+  }
+}
+
+@keyframes watercolorDriftSlow {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-12px, 5px, 0) scale(1.015);
+  }
+}
+
+.animate-wash-drift {
+  animation: watercolorDrift 18s ease-in-out infinite;
+}
+
+.animate-wash-drift-slow {
+  animation: watercolorDriftSlow 24s ease-in-out infinite;
+}
+
+/* Subtle clean scrollbar for horizontal hourly sky arc on narrow mobile screens */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-wash-drift,
+  .animate-wash-drift-slow {
+    animation: none;
+  }
+}
