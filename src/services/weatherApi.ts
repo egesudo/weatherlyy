@@ -1,4 +1,5 @@
 import {
+  AirQualitySummary,
   AtmosphereTheme,
   DailyForecast,
   HourlyPoint,
@@ -9,57 +10,25 @@ import {
   WeatherBundle,
 } from '../types/weather';
 
-const SAVED_PLACES_KEY = 'alder_sky_saved_places_v2';
-const ACTIVE_PLACE_ID_KEY = 'alder_sky_active_place_v1';
-const UNIT_PREF_KEY = 'alder_sky_unit_v1';
-const WEATHER_CACHE_KEY = 'alder_sky_weather_cache_v2';
-const GEO_VISITED_KEY = 'alder_sky_geo_checked_v1';
+import { logDiagnostic } from './geolocationService';
 
-export const CACHE_FRESH_MS = 10 * 60 * 1000; // 10 dakika
+const SAVED_PLACES_KEY = 'alder_sky_saved_places_v3';
+const ACTIVE_PLACE_ID_KEY = 'alder_sky_active_place_v2';
+const UNIT_PREF_KEY = 'alder_sky_unit_v1';
+const WEATHER_CACHE_KEY = 'alder_sky_weather_cache_v4';
+
+export const CACHE_FRESH_MS = 12 * 60 * 1000; // 12 dakika TTL
 const REQUEST_TIMEOUT_MS = 8000; // İstek başına 8 saniye
 
-export const DEFAULT_PLACES: SavedPlace[] = [
-  {
-    id: 'kyoto-jp',
-    name: 'Kyoto',
-    admin1: 'Kyoto',
-    country: 'Japonya',
-    latitude: 35.0116,
-    longitude: 135.7681,
-    elevation: 50,
-    timezone: 'Asia/Tokyo',
-  },
-  {
-    id: 'edinburgh-gb',
-    name: 'Edinburgh',
-    admin1: 'İskoçya',
-    country: 'Birleşik Krallık',
-    latitude: 55.9533,
-    longitude: -3.1883,
-    elevation: 47,
-    timezone: 'Europe/London',
-  },
-  {
-    id: 'lisbon-pt',
-    name: 'Lizbon',
-    admin1: 'Lizbon',
-    country: 'Portekiz',
-    latitude: 38.7223,
-    longitude: -9.1393,
-    elevation: 20,
-    timezone: 'Europe/Lisbon',
-  },
-  {
-    id: 'reykjavik-is',
-    name: 'Reykjavik',
-    admin1: 'Başkent Bölgesi',
-    country: 'İzlanda',
-    latitude: 64.1466,
-    longitude: -21.9426,
-    elevation: 14,
-    timezone: 'Atlantic/Reykjavik',
-  },
-];
+export function europeanAqiLabel(aqi: number | null): string {
+  if (aqi === null) return 'Veri yok';
+  if (aqi <= 20) return 'İyi';
+  if (aqi <= 40) return 'Makul';
+  if (aqi <= 60) return 'Orta';
+  if (aqi <= 80) return 'Kötü';
+  if (aqi <= 100) return 'Çok kötü';
+  return 'Aşırı kötü';
+}
 
 /* ---------- Safe Number & Validation Helpers ---------- */
 
@@ -167,10 +136,10 @@ async function fetchJsonWithTimeoutAndRetry(
 export function loadSavedPlaces(): SavedPlace[] {
   try {
     const raw = localStorage.getItem(SAVED_PLACES_KEY);
-    if (!raw) return DEFAULT_PLACES;
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      const valid = parsed.filter(
+      return parsed.filter(
         (item): item is SavedPlace =>
           Boolean(item) &&
           typeof item === 'object' &&
@@ -184,14 +153,11 @@ export function loadSavedPlaces(): SavedPlace[] {
           typeof item.longitude === 'number' &&
           Number.isFinite(item.longitude)
       );
-      if (valid.length > 0) {
-        return valid;
-      }
     }
   } catch {
-    // Fallback to curated defaults
+    // Empty user list when storage fails
   }
-  return DEFAULT_PLACES;
+  return [];
 }
 
 export function persistSavedPlaces(places: SavedPlace[]): void {
@@ -202,7 +168,7 @@ export function persistSavedPlaces(places: SavedPlace[]): void {
   }
 }
 
-export function loadActivePlaceId(places: SavedPlace[]): string {
+export function loadActivePlaceId(places: SavedPlace[]): string | null {
   try {
     const stored = localStorage.getItem(ACTIVE_PLACE_ID_KEY);
     if (stored && places.some((p) => p.id === stored)) {
@@ -211,7 +177,7 @@ export function loadActivePlaceId(places: SavedPlace[]): string {
   } catch {
     // Ignore
   }
-  return places[0]?.id ?? DEFAULT_PLACES[0].id;
+  return places[0]?.id ?? null;
 }
 
 export function persistActivePlaceId(id: string): void {
@@ -248,8 +214,17 @@ export function readCachedWeather(placeId: string): WeatherBundle | null {
     const entry = map[placeId];
     if (
       !entry ||
+      entry.source !== 'Open-Meteo' ||
       typeof entry.fetchedAt !== 'number' ||
       !Number.isFinite(entry.fetchedAt) ||
+      typeof entry.requestedLatitude !== 'number' ||
+      !Number.isFinite(entry.requestedLatitude) ||
+      typeof entry.requestedLongitude !== 'number' ||
+      !Number.isFinite(entry.requestedLongitude) ||
+      typeof entry.providerLatitude !== 'number' ||
+      !Number.isFinite(entry.providerLatitude) ||
+      typeof entry.providerLongitude !== 'number' ||
+      !Number.isFinite(entry.providerLongitude) ||
       typeof entry.timezone !== 'string' ||
       !entry.timezone ||
       typeof entry.utcOffsetSeconds !== 'number' ||
@@ -296,22 +271,6 @@ export function writeCachedWeather(bundle: WeatherBundle): void {
   }
 }
 
-export function hasAttemptedInitialGeo(): boolean {
-  try {
-    return localStorage.getItem(GEO_VISITED_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function markInitialGeoAttempted(): void {
-  try {
-    localStorage.setItem(GEO_VISITED_KEY, '1');
-  } catch {
-    // Ignore
-  }
-}
-
 /* ---------- Formatting & Meteorological Helpers ---------- */
 
 export function convertTemp(tempCelsius: number, unit: TemperatureUnit): number {
@@ -329,9 +288,9 @@ export function formatSpeed(kmh: number | null, unit: TemperatureUnit): string {
   return `${Math.round(kmh)} km/sa`;
 }
 
-export function formatCoordinates(lat: number, lon: number): string {
-  const latLabel = `${Math.abs(lat).toFixed(2)}° ${lat >= 0 ? 'K' : 'G'}`;
-  const lonLabel = `${Math.abs(lon).toFixed(2)}° ${lon >= 0 ? 'D' : 'B'}`;
+export function formatCoordinates(lat: number, lon: number, decimals = 2): string {
+  const latLabel = `${Math.abs(lat).toFixed(decimals)}° ${lat >= 0 ? 'K' : 'G'}`;
+  const lonLabel = `${Math.abs(lon).toFixed(decimals)}° ${lon >= 0 ? 'D' : 'B'}`;
   return `${latLabel}, ${lonLabel}`;
 }
 
@@ -635,71 +594,6 @@ function isHourInDaylight(hourIso: string, daily: DailyForecast[]): boolean {
   return hourIso >= dayMatch.sunriseIso && hourIso <= dayMatch.sunsetIso;
 }
 
-/* ---------- Browser Geolocation & Permission Handling ---------- */
-
-export type GeolocationPermissionState = 'granted' | 'prompt' | 'denied' | 'unknown';
-
-export async function getGeolocationPermissionState(): Promise<GeolocationPermissionState> {
-  if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
-    return 'unknown';
-  }
-  try {
-    const status = await navigator.permissions.query({ name: 'geolocation' });
-    if (status.state === 'granted' || status.state === 'prompt' || status.state === 'denied') {
-      return status.state;
-    }
-  } catch {
-    // Some browsers throw for permissions query
-  }
-  return 'unknown';
-}
-
-export type GeolocationOutcome =
-  | { status: 'granted'; place: SavedPlace }
-  | { status: 'denied' }
-  | { status: 'unavailable' };
-
-export function requestCurrentLocation(): Promise<GeolocationOutcome> {
-  if (typeof navigator === 'undefined' || !navigator.geolocation) {
-    return Promise.resolve({ status: 'unavailable' });
-  }
-
-  return new Promise((resolve) => {
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const lat = Number(pos.coords.latitude.toFixed(4));
-        const lon = Number(pos.coords.longitude.toFixed(4));
-        const altitude = toFiniteNumber(pos.coords.altitude);
-        resolve({
-          status: 'granted',
-          place: {
-            id: 'current-location',
-            name: 'Algılanan Konum',
-            admin1: formatCoordinates(lat, lon),
-            country: 'Bölgesel tahmin ağı',
-            latitude: lat,
-            longitude: lon,
-            elevation: altitude !== null ? Math.round(altitude) : null,
-            isGeolocated: true,
-          },
-        });
-      },
-      (err) => {
-        if (err.code === err.PERMISSION_DENIED) {
-          resolve({ status: 'denied' });
-        } else {
-          resolve({ status: 'unavailable' });
-        }
-      },
-      {
-        enableHighAccuracy: false,
-        timeout: 8000,
-        maximumAge: 300000,
-      }
-    );
-  });
-}
-
 /* ---------- Deduplicated Open-Meteo Geocoding & Forecast Calls ---------- */
 
 const inFlightWeatherRequests = new Map<string, Promise<WeatherBundle>>();
@@ -765,6 +659,23 @@ function validateAndParseForecast(
   data: Record<string, unknown>,
   place: SavedPlace
 ): WeatherBundle {
+  const providerLat = requireFiniteNumber(data.latitude, 'latitude');
+  const providerLon = requireFiniteNumber(data.longitude, 'longitude');
+  if (
+    providerLat < -90 ||
+    providerLat > 90 ||
+    providerLon < -180 ||
+    providerLon > 180
+  ) {
+    throw new Error('Open-Meteo returned out-of-range coordinates.');
+  }
+  const latDiff = Math.abs(providerLat - place.latitude);
+  const rawLonDiff = Math.abs(providerLon - place.longitude);
+  const lonDiff = Math.min(rawLonDiff, 360 - rawLonDiff);
+  if (latDiff > 2.0 || lonDiff > 2.5) {
+    throw new Error('Open-Meteo returned coordinates mismatched with the requested location.');
+  }
+
   const currentRaw = data.current as Record<string, unknown> | undefined;
   const hourlyRaw = data.hourly as Record<string, unknown> | undefined;
   const dailyRaw = data.daily as Record<string, unknown> | undefined;
@@ -783,15 +694,27 @@ function validateAndParseForecast(
   const utcOffsetSeconds = toFiniteNumber(data.utc_offset_seconds) ?? 0;
   const gridElevation = toFiniteNumber(data.elevation) ?? place.elevation ?? null;
 
-  const currentTime = typeof currentRaw.time === 'string' ? currentRaw.time : String(hourlyRaw.time[0]);
+  const currentTime =
+    typeof currentRaw.time === 'string' && currentRaw.time.trim()
+      ? currentRaw.time
+      : String(hourlyRaw.time[0] ?? '');
+  if (!currentTime) {
+    throw new Error('Forecast response missing valid timestamp.');
+  }
   const currentTemp = requireFiniteNumber(currentRaw.temperature_2m, 'current.temperature_2m');
-  const currentCode = toFiniteNumber(currentRaw.weather_code) ?? 0;
+  const currentCode = requireFiniteNumber(currentRaw.weather_code, 'current.weather_code');
   const isDayVal = toFiniteNumber(currentRaw.is_day);
 
   const dailyTimes = dailyRaw.time as unknown[];
   const dailyCodes = Array.isArray(dailyRaw.weather_code) ? dailyRaw.weather_code : [];
   const dailyMax = Array.isArray(dailyRaw.temperature_2m_max) ? dailyRaw.temperature_2m_max : [];
   const dailyMin = Array.isArray(dailyRaw.temperature_2m_min) ? dailyRaw.temperature_2m_min : [];
+  const dailyApparentMax = Array.isArray(dailyRaw.apparent_temperature_max)
+    ? dailyRaw.apparent_temperature_max
+    : [];
+  const dailyApparentMin = Array.isArray(dailyRaw.apparent_temperature_min)
+    ? dailyRaw.apparent_temperature_min
+    : [];
   const dailyPrecipProb = Array.isArray(dailyRaw.precipitation_probability_max)
     ? dailyRaw.precipitation_probability_max
     : [];
@@ -801,7 +724,7 @@ function validateAndParseForecast(
   const dailyUv = Array.isArray(dailyRaw.uv_index_max) ? dailyRaw.uv_index_max : [];
   const dailyWind = Array.isArray(dailyRaw.wind_speed_10m_max) ? dailyRaw.wind_speed_10m_max : [];
 
-  const daily: DailyForecast[] = [];
+  const dailyAll: DailyForecast[] = [];
   for (let idx = 0; idx < dailyTimes.length; idx++) {
     const rawDate = dailyTimes[idx];
     const dateStr = typeof rawDate === 'string' ? rawDate : '';
@@ -811,31 +734,24 @@ function validateAndParseForecast(
 
     const [y, m, d] = dateStr.split('-').map(Number);
     const utcDate = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
-    const dayShort =
-      idx === 0
-        ? 'Bugün'
-        : new Intl.DateTimeFormat('tr-TR', { weekday: 'short', timeZone: 'UTC' }).format(utcDate);
-    const dayFull =
-      idx === 0
-        ? 'Bugün'
-        : new Intl.DateTimeFormat('tr-TR', { weekday: 'long', timeZone: 'UTC' }).format(utcDate);
-    const dateLabel = new Intl.DateTimeFormat('tr-TR', {
-      month: 'short',
-      day: 'numeric',
-      timeZone: 'UTC',
-    }).format(utcDate);
 
     const rawSunrise = dailySunrise[idx];
     const rawSunset = dailySunset[idx];
 
-    daily.push({
+    dailyAll.push({
       dateIso: dateStr,
-      dayShort,
-      dayFull,
-      dateLabel,
+      dayShort: '',
+      dayFull: '',
+      dateLabel: new Intl.DateTimeFormat('tr-TR', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+      }).format(utcDate),
       weatherCode: toFiniteNumber(dailyCodes[idx]) ?? 0,
       tempMax: tMax,
       tempMin: tMin,
+      apparentTempMax: toFiniteNumber(dailyApparentMax[idx]),
+      apparentTempMin: toFiniteNumber(dailyApparentMin[idx]),
       precipitationProbMax: toFiniteNumber(dailyPrecipProb[idx]),
       precipitationSum: toFiniteNumber(dailyPrecipSum[idx]),
       sunriseIso: typeof rawSunrise === 'string' ? rawSunrise : null,
@@ -844,6 +760,28 @@ function validateAndParseForecast(
       windSpeedMax: toFiniteNumber(dailyWind[idx]),
     });
   }
+
+  const currentDateStr = currentTime.slice(0, 10);
+  const todayDailyIdx = Math.max(
+    0,
+    dailyAll.findIndex((d) => d.dateIso >= currentDateStr)
+  );
+  const yesterdayDaily = todayDailyIdx > 0 ? dailyAll[todayDailyIdx - 1] : null;
+  const daily = dailyAll.slice(todayDailyIdx, todayDailyIdx + 7).map((item, idx) => {
+    const [y, m, d] = item.dateIso.split('-').map(Number);
+    const utcDate = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+    return {
+      ...item,
+      dayShort:
+        idx === 0
+          ? 'Bugün'
+          : new Intl.DateTimeFormat('tr-TR', { weekday: 'short', timeZone: 'UTC' }).format(utcDate),
+      dayFull:
+        idx === 0
+          ? 'Bugün'
+          : new Intl.DateTimeFormat('tr-TR', { weekday: 'long', timeZone: 'UTC' }).format(utcDate),
+    };
+  });
 
   if (daily.length === 0) {
     throw new Error('Günlük tahminde geçerli veri bulunamadı.');
@@ -854,11 +792,15 @@ function validateAndParseForecast(
   const hourlyApparent = Array.isArray(hourlyRaw.apparent_temperature)
     ? hourlyRaw.apparent_temperature
     : [];
+  const hourlyHumidity = Array.isArray(hourlyRaw.relative_humidity_2m)
+    ? hourlyRaw.relative_humidity_2m
+    : [];
   const hourlyPrecipProb = Array.isArray(hourlyRaw.precipitation_probability)
     ? hourlyRaw.precipitation_probability
     : [];
   const hourlyPrecip = Array.isArray(hourlyRaw.precipitation) ? hourlyRaw.precipitation : [];
   const hourlyCodes = Array.isArray(hourlyRaw.weather_code) ? hourlyRaw.weather_code : [];
+  const hourlyCloudCover = Array.isArray(hourlyRaw.cloud_cover) ? hourlyRaw.cloud_cover : [];
   const hourlyWinds = Array.isArray(hourlyRaw.wind_speed_10m) ? hourlyRaw.wind_speed_10m : [];
 
   const currentHourPrefix = currentTime.slice(0, 13);
@@ -866,6 +808,19 @@ function validateAndParseForecast(
     (t) => typeof t === 'string' && t.startsWith(currentHourPrefix)
   );
   if (startIdx < 0) startIdx = 0;
+
+  // Match same hour 24 hours earlier from past_days=1
+  let yesterdayTempCelsius: number | null = null;
+  if (startIdx >= 24) {
+    yesterdayTempCelsius = toFiniteNumber(hourlyTemps[startIdx - 24]);
+  } else if (yesterdayDaily) {
+    const targetHour = currentTime.slice(11, 13);
+    const yPrefix = `${yesterdayDaily.dateIso}T${targetHour}`;
+    const yIdx = hourlyTimes.findIndex((t) => typeof t === 'string' && t.startsWith(yPrefix));
+    if (yIdx >= 0) {
+      yesterdayTempCelsius = toFiniteNumber(hourlyTemps[yIdx]);
+    }
+  }
 
   const hourly: HourlyPoint[] = [];
   for (let i = startIdx; i < Math.min(startIdx + 24, hourlyTimes.length); i++) {
@@ -882,12 +837,22 @@ function validateAndParseForecast(
       hourLabel: i === startIdx ? 'Şimdi' : clockLabel,
       temperature: temp,
       apparentTemperature: toFiniteNumber(hourlyApparent[i]),
+      humidity: toFiniteNumber(hourlyHumidity[i]),
       precipitationProbability: toFiniteNumber(hourlyPrecipProb[i]),
       precipitation: toFiniteNumber(hourlyPrecip[i]),
-      weatherCode: toFiniteNumber(hourlyCodes[i]) ?? currentCode,
+      weatherCode:
+        i === startIdx ? currentCode : (toFiniteNumber(hourlyCodes[i]) ?? currentCode),
+      cloudCover:
+        i === startIdx
+          ? (toFiniteNumber(currentRaw.cloud_cover) ?? toFiniteNumber(hourlyCloudCover[i]))
+          : toFiniteNumber(hourlyCloudCover[i]),
       windSpeed: toFiniteNumber(hourlyWinds[i]),
-      isDay: isHourInDaylight(iso, daily),
+      isDay: i === startIdx ? (isDayVal === null ? isHourInDaylight(iso, daily) : isDayVal === 1) : isHourInDaylight(iso, daily),
     });
+  }
+
+  if (hourly.length === 0) {
+    throw new Error('Saatlik tahminde geçerli veri bulunamadı.');
   }
 
   return {
@@ -896,6 +861,11 @@ function validateAndParseForecast(
       elevation: gridElevation,
       timezone,
     },
+    source: 'Open-Meteo',
+    requestedLatitude: place.latitude,
+    requestedLongitude: place.longitude,
+    providerLatitude: providerLat,
+    providerLongitude: providerLon,
     timezone,
     utcOffsetSeconds,
     elevation: gridElevation,
@@ -905,6 +875,10 @@ function validateAndParseForecast(
       humidity: toFiniteNumber(currentRaw.relative_humidity_2m),
       precipitation: toFiniteNumber(currentRaw.precipitation),
       rain: toFiniteNumber(currentRaw.rain),
+      showers: toFiniteNumber(currentRaw.showers),
+      snowfall: toFiniteNumber(currentRaw.snowfall),
+      cloudCover: toFiniteNumber(currentRaw.cloud_cover),
+      pressureMsl: toFiniteNumber(currentRaw.pressure_msl),
       weatherCode: currentCode,
       windSpeed: toFiniteNumber(currentRaw.wind_speed_10m),
       windDirection: toFiniteNumber(currentRaw.wind_direction_10m),
@@ -914,8 +888,47 @@ function validateAndParseForecast(
     },
     hourly,
     daily,
+    yesterdayTempCelsius,
+    yesterdayMaxCelsius: yesterdayDaily ? yesterdayDaily.tempMax : null,
+    airQuality: null,
     fetchedAt: Date.now(),
   };
+}
+
+export async function fetchAirQualitySummary(
+  latitude: number,
+  longitude: number,
+  signal?: AbortSignal
+): Promise<AirQualitySummary | null> {
+  const params = new URLSearchParams({
+    latitude: String(latitude),
+    longitude: String(longitude),
+    current: 'european_aqi,pm2_5,pm10',
+    timezone: 'auto',
+  });
+  const url = `https://air-quality-api.open-meteo.com/v1/air-quality?${params.toString()}`;
+
+  try {
+    const data = await fetchJsonWithTimeoutAndRetry(url, signal);
+    const cur = data.current as Record<string, unknown> | undefined;
+    if (!cur || typeof cur !== 'object') return null;
+    const europeanAqi = toFiniteNumber(cur.european_aqi);
+    const pm25 = toFiniteNumber(cur.pm2_5);
+    const pm10 = toFiniteNumber(cur.pm10);
+    if (europeanAqi === null && pm25 === null && pm10 === null) return null;
+
+    return {
+      europeanAqi: europeanAqi !== null ? Math.round(europeanAqi) : null,
+      pm25: pm25 !== null ? Math.round(pm25 * 10) / 10 : null,
+      pm10: pm10 !== null ? Math.round(pm10 * 10) / 10 : null,
+      categoryLabel: europeanAqiLabel(europeanAqi),
+      fetchedAt: Date.now(),
+    };
+  } catch (err) {
+    if ((err as Error).name === 'AbortError') throw err;
+    logDiagnostic('weather', 'warn', 'Open-Meteo hava kalitesi (AQI) verisi alınamadı.');
+    return null;
+  }
 }
 
 export async function fetchWeatherForPlace(
@@ -923,7 +936,18 @@ export async function fetchWeatherForPlace(
   signal?: AbortSignal,
   bypassDedupe = false
 ): Promise<WeatherBundle> {
-  const dedupeKey = `${place.latitude.toFixed(4)},${place.longitude.toFixed(4)}`;
+  if (
+    !Number.isFinite(place.latitude) ||
+    place.latitude < -90 ||
+    place.latitude > 90 ||
+    !Number.isFinite(place.longitude) ||
+    place.longitude < -180 ||
+    place.longitude > 180
+  ) {
+    throw new Error('Invalid location coordinates for weather request.');
+  }
+
+  const dedupeKey = `${place.latitude.toFixed(5)},${place.longitude.toFixed(5)}`;
   const existing = !bypassDedupe && !signal ? inFlightWeatherRequests.get(dedupeKey) : undefined;
   if (existing) {
     return existing;
@@ -934,15 +958,19 @@ export async function fetchWeatherForPlace(
     longitude: String(place.longitude),
     current: [
       'temperature_2m',
-      'apparent_temperature',
       'relative_humidity_2m',
+      'apparent_temperature',
+      'is_day',
       'precipitation',
       'rain',
+      'showers',
+      'snowfall',
       'weather_code',
+      'cloud_cover',
+      'pressure_msl',
       'wind_speed_10m',
       'wind_direction_10m',
       'wind_gusts_10m',
-      'is_day',
     ].join(','),
     hourly: [
       'temperature_2m',
@@ -950,31 +978,59 @@ export async function fetchWeatherForPlace(
       'precipitation_probability',
       'precipitation',
       'weather_code',
+      'cloud_cover',
       'wind_speed_10m',
+      'relative_humidity_2m',
     ].join(','),
     daily: [
       'weather_code',
       'temperature_2m_max',
       'temperature_2m_min',
-      'precipitation_probability_max',
-      'precipitation_sum',
+      'apparent_temperature_max',
+      'apparent_temperature_min',
       'sunrise',
       'sunset',
-      'uv_index_max',
+      'precipitation_probability_max',
+      'precipitation_sum',
       'wind_speed_10m_max',
+      'uv_index_max',
     ].join(','),
+    timezone: 'auto',
+    past_days: '1',
+    forecast_days: '7',
     temperature_unit: 'celsius',
     wind_speed_unit: 'kmh',
     precipitation_unit: 'mm',
-    timezone: 'auto',
-    forecast_days: '7',
   });
 
   const url = `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
 
   const promise = (async () => {
-    const data = await fetchJsonWithTimeoutAndRetry(url, signal);
-    return validateAndParseForecast(data, place);
+    logDiagnostic(
+      'weather',
+      'info',
+      `Open-Meteo isteği gönderiliyor: ${place.latitude.toFixed(2)}, ${place.longitude.toFixed(2)} (${place.name})`
+    );
+    const requestStartedMs = Date.now();
+    const [forecastResult, aqiResult] = await Promise.allSettled([
+      fetchJsonWithTimeoutAndRetry(url, signal),
+      fetchAirQualitySummary(place.latitude, place.longitude, signal),
+    ]);
+
+    if (forecastResult.status === 'rejected') {
+      throw forecastResult.reason;
+    }
+
+    const bundle = validateAndParseForecast(forecastResult.value, place);
+    bundle.transferLatencyMs = Math.max(1, Date.now() - requestStartedMs);
+    bundle.airQuality = aqiResult.status === 'fulfilled' ? aqiResult.value : null;
+
+    logDiagnostic(
+      'weather',
+      'info',
+      `Open-Meteo doğrulandı (${bundle.transferLatencyMs} ms): ${bundle.timezone}, ızgara ${bundle.providerLatitude.toFixed(2)},${bundle.providerLongitude.toFixed(2)}`
+    );
+    return bundle;
   })();
 
   if (!bypassDedupe && !signal) {
@@ -989,38 +1045,62 @@ export async function fetchWeatherForPlace(
   }
 }
 
-export async function fetchQuickCurrentSnapshot(
-  place: SavedPlace,
+export async function fetchSavedPlacesSnapshots(
+  places: SavedPlace[],
   signal?: AbortSignal
-): Promise<{ temperature: number; weatherCode: number; isDay: boolean } | null> {
-  const cached = readCachedWeather(place.id);
-  if (isCacheFresh(cached)) {
-    return {
-      temperature: cached!.current.temperature,
-      weatherCode: cached!.current.weatherCode,
-      isDay: cached!.current.isDay,
-    };
+): Promise<Record<string, number>> {
+  const result: Record<string, number> = {};
+  if (places.length === 0) return result;
+
+  const missingOrStale: SavedPlace[] = [];
+  for (const place of places) {
+    const cached = readCachedWeather(place.id);
+    if (cached) {
+      result[place.id] = cached.current.temperature;
+    }
+    if (!isCacheFresh(cached)) {
+      missingOrStale.push(place);
+    }
   }
 
+  if (missingOrStale.length === 0) return result;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return result;
+
   try {
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,weather_code,is_day&temperature_unit=celsius&timezone=auto`;
-    const data = await fetchJsonWithTimeoutAndRetry(url, signal);
-    const cur = data.current as Record<string, unknown> | undefined;
-    if (!cur) return null;
-    const temp = toFiniteNumber(cur.temperature_2m);
-    if (temp === null) return null;
-    return {
-      temperature: temp,
-      weatherCode: toFiniteNumber(cur.weather_code) ?? 0,
-      isDay: (toFiniteNumber(cur.is_day) ?? 1) === 1,
-    };
-  } catch {
-    return cached
-      ? {
-          temperature: cached.current.temperature,
-          weatherCode: cached.current.weatherCode,
-          isDay: cached.current.isDay,
+    const lats = missingOrStale.map((p) => p.latitude).join(',');
+    const lons = missingOrStale.map((p) => p.longitude).join(',');
+    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lons}&current=temperature_2m&temperature_unit=celsius&timezone=auto`;
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timeoutId = globalThis.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      globalThis.clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onExternalAbort);
+      if (!response.ok) return result;
+
+      const payload = (await response.json()) as unknown;
+      const rows = Array.isArray(payload) ? payload : [payload];
+      rows.forEach((row, idx) => {
+        const place = missingOrStale[idx];
+        if (!place || !row || typeof row !== 'object') return;
+        const cur = (row as Record<string, unknown>).current as Record<string, unknown> | undefined;
+        const temp = cur ? toFiniteNumber(cur.temperature_2m) : null;
+        if (temp !== null) {
+          result[place.id] = temp;
         }
-      : null;
+      });
+    } catch (err) {
+      globalThis.clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onExternalAbort);
+      if ((err as Error).name === 'AbortError') throw err;
+    }
+  } catch {
+    // Keep cached values gracefully on network failure
   }
+
+  return result;
 }

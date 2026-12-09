@@ -1,12 +1,78 @@
+import { SceneState, TimeOfDayTone } from '../types/weather';
+import { ResolvedScenePalette, resolveScenePalette } from './oklab';
 import {
   DetailSymbolType,
   WATERCOLOR_PALETTE as P,
   WatercolorCondition,
+  mapSceneToCondition,
+  quantizeSceneCacheKey,
 } from './watercolorTypes';
+
+export const LOOP_PERIOD_SEC = 24;
+const SWAY_FRAMES = 6;
+const STEP_FPS = 6; // ~4-8 fps storybook motion
 
 export interface Point2D {
   x: number;
   y: number;
+}
+
+export interface SceneCloudBand {
+  yFrac: number;
+  w: number;
+  h: number;
+  cyclesPerLoop: number;
+  phaseOffset: number;
+  alphaScale: number;
+}
+
+export interface SceneSpriteBundle {
+  key: string;
+  dpr: number;
+  width: number;
+  height: number;
+  variant: 'hero' | 'horizon';
+  condition: WatercolorCondition;
+  staticBase: HTMLCanvasElement;
+  treeSwaySheet: HTMLCanvasElement | null;
+  sunGlowSprite: HTMLCanvasElement | null;
+  cloudSprites: HTMLCanvasElement[];
+  cloudBands: SceneCloudBand[];
+  starSprites?: HTMLCanvasElement[];
+  mistSprite: HTMLCanvasElement | null;
+  precipTile: HTMLCanvasElement | null;
+  lightningSprite: HTMLCanvasElement | null;
+  leafSprite: HTMLCanvasElement | null;
+}
+
+/**
+ * Runtime assertion guaranteeing every painted sprite has transparent outer corners
+ * (alpha === 0 at all 4 corner pixels) so rectangular tile boxes can never appear.
+ */
+export function assertCanvasCornersTransparent(
+  canvas: HTMLCanvasElement,
+  label = 'sprite'
+): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w < 2 || h < 2) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx || typeof ctx.getImageData !== 'function') return;
+
+  const corners: Array<[number, number]> = [
+    [0, 0],
+    [w - 1, 0],
+    [0, h - 1],
+    [w - 1, h - 1],
+  ];
+  for (const [x, y] of corners) {
+    const a = ctx.getImageData(x, y, 1, 1).data[3];
+    if (a !== 0) {
+      throw new Error(
+        `Opaque tile violation in "${label}": corner (${x},${y}) alpha=${a} (expected 0).`
+      );
+    }
+  }
 }
 
 // Deterministic seeded PRNG so watercolor edges never flicker
@@ -29,7 +95,6 @@ export function hashString(input: string): number {
   return h >>> 0;
 }
 
-// Subdivide a polygon with stochastic midpoint displacement to create organic silhouettes
 export function subdividePolygon(
   points: Point2D[],
   iterations: number,
@@ -49,7 +114,7 @@ export function subdividePolygon(
       const nx = len > 0 ? -dy / len : 0;
       const ny = len > 0 ? dx / len : 0;
       const offset = (rng() - 0.5) * len * scale;
-      const slide = 0.42 + rng() * 0.16;
+      const slide = 0.41 + rng() * 0.18;
       next.push(a);
       next.push({
         x: a.x + dx * slide + nx * offset,
@@ -68,7 +133,7 @@ export function makeEllipsePolygon(
   ry: number,
   vertices: number,
   rng: () => number,
-  wobble = 0.14
+  wobble = 0.16
 ): Point2D[] {
   const pts: Point2D[] = [];
   for (let i = 0; i < vertices; i++) {
@@ -108,9 +173,12 @@ export interface WashStyle {
   subdivisions?: number;
   edgeAlpha?: number;
   edgeWidth?: number;
+  innerLift?: boolean;
+  splashes?: number;
+  paperTone?: TimeOfDayTone;
 }
 
-// Paint a multi-glaze translucent watercolor wash with edge pigment pooling and optional bleed
+// Traditional watercolor wash: translucent glazes, destination-out center lift, wet-in-wet bleed, backrun rim, dropped splashes
 export function paintWatercolorWash(
   ctx: CanvasRenderingContext2D,
   basePolygon: Point2D[],
@@ -118,48 +186,106 @@ export function paintWatercolorWash(
   style: WashStyle
 ): void {
   const rng = createSeededRng(seed);
-  const glazes = style.glazes ?? 4;
-  const baseAlpha = style.baseAlpha ?? 0.22;
+  const glazes = style.glazes ?? 3;
+  const baseAlpha = style.baseAlpha ?? 0.24;
   const subdivisions = style.subdivisions ?? 3;
-  const roughness = style.roughness ?? 0.34;
+  const roughness = style.roughness ?? 0.32;
+
+  let cx = 0;
+  let cy = 0;
+  let maxRadius = 8;
+  for (const p of basePolygon) {
+    cx += p.x;
+    cy += p.y;
+  }
+  cx /= Math.max(1, basePolygon.length);
+  cy /= Math.max(1, basePolygon.length);
+  for (const p of basePolygon) {
+    maxRadius = Math.max(maxRadius, Math.hypot(p.x - cx, p.y - cy));
+  }
 
   ctx.save();
   for (let g = 0; g < glazes; g++) {
     const poly = subdividePolygon(basePolygon, subdivisions, roughness, rng);
-    const shiftX = (rng() - 0.5) * 2.2;
-    const shiftY = (rng() - 0.5) * 2.2;
+    const shiftX = (rng() - 0.5) * 1.8;
+    const shiftY = (rng() - 0.5) * 1.8;
     const shifted = poly.map((p) => ({ x: p.x + shiftX, y: p.y + shiftY }));
 
     traceClosedPath(ctx, shifted);
-    ctx.globalAlpha = baseAlpha * (0.8 + rng() * 0.4);
+    ctx.globalAlpha = baseAlpha * (0.8 + rng() * 0.36);
     ctx.fillStyle = style.fill;
     ctx.fill();
 
-    // Wet-in-wet inner color bleed on middle glaze
+    // Wet-in-wet pigment bloom inside the middle glaze
     if (style.bleedColor && g === Math.floor(glazes / 2)) {
-      const cx = shifted.reduce((s, p) => s + p.x, 0) / shifted.length;
-      const cy = shifted.reduce((s, p) => s + p.y, 0) / shifted.length;
+      const bleedShiftX = (rng() - 0.5) * maxRadius * 0.24;
+      const bleedShiftY = (rng() - 0.5) * maxRadius * 0.2;
       const inner = shifted.map((p) => ({
-        x: cx + (p.x - cx) * (0.62 + rng() * 0.14),
-        y: cy + (p.y - cy) * (0.62 + rng() * 0.14),
+        x: cx + bleedShiftX + (p.x - cx) * (0.58 + rng() * 0.16),
+        y: cy + bleedShiftY + (p.y - cy) * (0.58 + rng() * 0.16),
       }));
       traceClosedPath(ctx, inner);
-      ctx.globalAlpha = baseAlpha * 0.85;
+      ctx.globalAlpha = baseAlpha * 0.78;
       ctx.fillStyle = style.bleedColor;
       ctx.fill();
     }
   }
 
-  // Darker pigment accumulation near outer drying edge (backrun ring)
+  // Lighter pooled watercolor center carved gently via destination-out (keeps transparent alpha intact!)
+  if (style.innerLift !== false && maxRadius > 8) {
+    const liftPoly = subdividePolygon(
+      basePolygon.map((p) => ({
+        x: cx + (p.x - cx) * 0.56,
+        y: cy + (p.y - cy) * 0.52,
+      })),
+      Math.max(1, subdivisions - 1),
+      roughness * 0.65,
+      rng
+    );
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    traceClosedPath(ctx, liftPoly);
+    ctx.globalAlpha = 0.15;
+    ctx.fillStyle = '#000000';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Crinkled-rim backrun + darker drying edge where water pools
   if (style.edgeColor) {
-    const edgePoly = subdividePolygon(basePolygon, subdivisions, roughness * 0.9, rng);
-    traceClosedPath(ctx, edgePoly);
-    ctx.globalAlpha = style.edgeAlpha ?? 0.22;
+    const backrunPoly = subdividePolygon(basePolygon, subdivisions, roughness * 1.02, rng);
+    traceClosedPath(ctx, backrunPoly);
+    ctx.globalAlpha = style.edgeAlpha ?? 0.24;
     ctx.strokeStyle = style.edgeColor;
-    ctx.lineWidth = style.edgeWidth ?? 1.4;
+    ctx.lineWidth = style.edgeWidth ?? 1.25;
     ctx.lineJoin = 'round';
     ctx.stroke();
+
+    const innerBackrun = backrunPoly.map((p) => ({
+      x: cx + (p.x - cx) * (0.93 + (rng() - 0.5) * 0.04),
+      y: cy + (p.y - cy) * (0.93 + (rng() - 0.5) * 0.04),
+    }));
+    traceClosedPath(ctx, innerBackrun);
+    ctx.globalAlpha = (style.edgeAlpha ?? 0.24) * 0.52;
+    ctx.lineWidth = Math.max(0.6, (style.edgeWidth ?? 1.25) * 0.58);
+    ctx.stroke();
   }
+
+  // Tiny dropped pigment splashes near wet edge
+  const splashCount = style.splashes ?? 0;
+  for (let s = 0; s < splashCount; s++) {
+    const angle = rng() * Math.PI * 2;
+    const dist = maxRadius * (0.72 + rng() * 0.42);
+    const sx = cx + Math.cos(angle) * dist;
+    const sy = cy + Math.sin(angle) * dist * 0.72;
+    const sr = 0.7 + rng() * 1.6;
+    ctx.beginPath();
+    ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+    ctx.globalAlpha = baseAlpha * (0.45 + rng() * 0.4);
+    ctx.fillStyle = style.edgeColor ?? style.fill;
+    ctx.fill();
+  }
+
   ctx.restore();
 }
 
@@ -177,43 +303,54 @@ export function paintOrganicBlob(
   paintWatercolorWash(ctx, base, seed + 17, style);
 }
 
-// Draw delicate variable-pressure graphite pencil stroke
-export function drawPencilPath(
+// Loose, light, slightly broken graphite pencil stroke offset gently from color edges
+export function drawBrokenPencilPath(
   ctx: CanvasRenderingContext2D,
   points: Point2D[],
   seed: number,
-  options?: { color?: string; width?: number; alpha?: number; wobble?: number }
+  options?: { color?: string; width?: number; alpha?: number; wobble?: number; breakProb?: number }
 ): void {
   if (points.length < 2) return;
   const rng = createSeededRng(seed);
-  const color = options?.color ?? P.inkWalnut;
-  const width = options?.width ?? 1.1;
-  const alpha = options?.alpha ?? 0.72;
-  const wobble = options?.wobble ?? 0.65;
+  const color = options?.color ?? P.inkPencil;
+  const width = options?.width ?? 0.95;
+  const alpha = options?.alpha ?? 0.5;
+  const wobble = options?.wobble ?? 0.85;
+  const breakProb = options?.breakProb ?? 0.18;
 
   ctx.save();
   ctx.strokeStyle = color;
   ctx.lineWidth = width;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  ctx.globalAlpha = alpha;
 
-  ctx.beginPath();
-  ctx.moveTo(points[0].x, points[0].y);
   for (let i = 1; i < points.length; i++) {
+    if (rng() < breakProb && points.length > 3) continue;
     const prev = points[i - 1];
     const curr = points[i];
-    const midX = (prev.x + curr.x) / 2 + (rng() - 0.5) * wobble;
-    const midY = (prev.y + curr.y) / 2 + (rng() - 0.5) * wobble;
-    ctx.quadraticCurveTo(prev.x, prev.y, midX, midY);
+    const ox = (rng() - 0.5) * 1.3;
+    const oy = (rng() - 0.5) * 1.3;
+    const midX = (prev.x + curr.x) / 2 + (rng() - 0.5) * wobble + ox;
+    const midY = (prev.y + curr.y) / 2 + (rng() - 0.5) * wobble + oy;
+
+    ctx.beginPath();
+    ctx.globalAlpha = alpha * (0.65 + rng() * 0.48);
+    ctx.moveTo(prev.x + ox * 0.7, prev.y + oy * 0.7);
+    ctx.quadraticCurveTo(midX, midY, curr.x + ox * 0.7, curr.y + oy * 0.7);
+    ctx.stroke();
   }
-  const last = points[points.length - 1];
-  ctx.lineTo(last.x, last.y);
-  ctx.stroke();
   ctx.restore();
 }
 
-// Draw a hand-sketched curved pencil arc (e.g., cloud belly contour or sun halo)
+export function drawPencilPath(
+  ctx: CanvasRenderingContext2D,
+  points: Point2D[],
+  seed: number,
+  options?: { color?: string; width?: number; alpha?: number; wobble?: number }
+): void {
+  drawBrokenPencilPath(ctx, points, seed, { ...options, breakProb: 0.14 });
+}
+
 export function drawPencilArc(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -229,13 +366,125 @@ export function drawPencilArc(
   const pts: Point2D[] = [];
   for (let i = 0; i <= steps; i++) {
     const a = startAngle + ((endAngle - startAngle) * i) / steps;
-    const j = (rng() - 0.5) * 0.9;
+    const j = (rng() - 0.5) * 1.15;
     pts.push({
       x: cx + Math.cos(a) * (r + j),
       y: cy + Math.sin(a) * (r + j),
     });
   }
-  drawPencilPath(ctx, pts, seed + 5, options);
+  drawBrokenPencilPath(ctx, pts, seed + 5, { ...options, breakProb: 0.2 });
+}
+
+function buildNoiseDisplacedPerimeter(
+  w: number,
+  h: number,
+  insetFracX: number,
+  insetFracY: number,
+  seed: number
+): Point2D[] {
+  const rng = createSeededRng(seed);
+  const left = w * insetFracX;
+  const right = w * (1 - insetFracX);
+  const top = h * insetFracY;
+  const bottom = h * (1 - insetFracY);
+  const spanX = right - left;
+  const spanY = bottom - top;
+  const pts: Point2D[] = [];
+  const segX = 14;
+  const segY = 6;
+
+  // Top edge (left -> right)
+  for (let i = 0; i < segX; i++) {
+    const u = i / segX;
+    const edgePin = Math.sin(u * Math.PI);
+    const wave =
+      Math.sin(u * Math.PI * 5 + rng() * 2) * h * 0.032 +
+      (rng() - 0.5) * h * 0.042;
+    pts.push({
+      x: left + u * spanX,
+      y: top + (1 - edgePin) * h * 0.045 + wave,
+    });
+  }
+  // Right edge (top -> bottom)
+  for (let i = 0; i < segY; i++) {
+    const u = i / segY;
+    const wave = (rng() - 0.5) * w * 0.038;
+    pts.push({
+      x: right + wave - Math.pow(Math.abs(u - 0.5) * 2, 1.5) * w * 0.03,
+      y: top + u * spanY,
+    });
+  }
+  // Bottom edge (right -> left)
+  for (let i = 0; i < segX; i++) {
+    const u = i / segX;
+    const edgePin = Math.sin(u * Math.PI);
+    const wave =
+      Math.cos(u * Math.PI * 6 + rng() * 2) * h * 0.038 +
+      (rng() - 0.5) * h * 0.045;
+    pts.push({
+      x: right - u * spanX,
+      y: bottom - (1 - edgePin) * h * 0.055 + wave,
+    });
+  }
+  // Left edge (bottom -> top)
+  for (let i = 0; i < segY; i++) {
+    const u = i / segY;
+    const wave = (rng() - 0.5) * w * 0.038;
+    pts.push({
+      x: left + wave + Math.pow(Math.abs(u - 0.5) * 2, 1.5) * w * 0.03,
+      y: bottom - u * spanY,
+    });
+  }
+
+  return subdividePolygon(pts, 2, 0.22, rng);
+}
+
+/**
+ * Masks any painted canvas with a noise-displaced ragged deckle edge so it fades
+ * organically onto the bare page paper—no rectangular crops and zero HTML gradient bars.
+ */
+function applyRaggedDeckleEdge(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  seed: number,
+  insetFracX = 0.045,
+  insetFracY = 0.065
+): void {
+  const maskCanvas =
+    typeof document !== 'undefined' ? document.createElement('canvas') : null;
+  if (!maskCanvas) return;
+
+  maskCanvas.width = Math.max(4, Math.round(w));
+  maskCanvas.height = Math.max(4, Math.round(h));
+  const mctx = maskCanvas.getContext('2d');
+  if (!mctx) return;
+
+  mctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+  const layers = [
+    { ix: insetFracX * 0.65, iy: insetFracY * 0.65, alpha: 0.34, s: seed + 1 },
+    { ix: insetFracX * 0.95, iy: insetFracY * 0.95, alpha: 0.45, s: seed + 19 },
+    { ix: insetFracX * 1.3, iy: insetFracY * 1.3, alpha: 0.85, s: seed + 37 },
+  ];
+
+  mctx.fillStyle = '#000000';
+  for (const layer of layers) {
+    const poly = buildNoiseDisplacedPerimeter(
+      maskCanvas.width,
+      maskCanvas.height,
+      layer.ix,
+      layer.iy,
+      layer.s
+    );
+    traceClosedPath(mctx, poly);
+    mctx.globalAlpha = layer.alpha;
+    mctx.fill();
+  }
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(maskCanvas, 0, 0, w, h);
+  ctx.restore();
 }
 
 // Cached seamless cold-press cotton paper grain canvas (generated once!)
@@ -257,10 +506,10 @@ export function getPaperGrainTile(): HTMLCanvasElement | null {
   const rng = createSeededRng(42019);
 
   for (let i = 0; i < data.length; i += 4) {
-    const grain = 236 + Math.floor((rng() - 0.5) * 32);
+    const grain = 236 + Math.floor((rng() - 0.5) * 34);
     data[i] = Math.min(255, grain + 4);
     data[i + 1] = Math.min(255, grain + 1);
-    data[i + 2] = Math.max(0, grain - 6);
+    data[i + 2] = Math.max(0, grain - 7);
     data[i + 3] = 255;
   }
   tctx.putImageData(img, 0, 0);
@@ -268,25 +517,56 @@ export function getPaperGrainTile(): HTMLCanvasElement | null {
   return cachedPaperTile;
 }
 
+/**
+ * Applies warm paper grain ONLY over already-painted opaque/translucent pixels via 'source-atop',
+ * preserving 0 alpha across empty/transparent areas so rectangular tiles can NEVER appear.
+ */
 export function applyPaperGrain(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  alpha = 0.24
+  alpha = 0.16
 ): void {
   const tile = getPaperGrainTile();
   if (!tile) return;
   const pattern = ctx.createPattern(tile, 'repeat');
   if (!pattern) return;
   ctx.save();
-  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalCompositeOperation = 'source-atop';
   ctx.globalAlpha = alpha;
   ctx.fillStyle = pattern;
   ctx.fillRect(0, 0, width, height);
   ctx.restore();
 }
 
-// Shared static offscreen sprite cache across tiers & conditions
+function makeOffscreenCanvas(
+  width: number,
+  height: number,
+  dpr: number,
+  painter: (ctx: CanvasRenderingContext2D, w: number, h: number) => void,
+  skipPaperGrain = false,
+  debugLabel = 'offscreen'
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(2, Math.round(width * dpr));
+  canvas.height = Math.max(2, Math.round(height * dpr));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  painter(ctx, width, height);
+  if (!skipPaperGrain) {
+    applyPaperGrain(ctx, width, height, 0.14);
+  }
+  ctx.restore();
+
+  assertCanvasCornersTransparent(canvas, debugLabel);
+  return canvas;
+}
+
 const staticLayerCache = new Map<string, HTMLCanvasElement>();
 
 export function getOrCreateCachedCanvas(
@@ -301,21 +581,10 @@ export function getOrCreateCachedCanvas(
   const existing = staticLayerCache.get(cacheKey);
   if (existing) return existing;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(width * dpr));
-  canvas.height = Math.max(1, Math.round(height * dpr));
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  const canvas = makeOffscreenCanvas(width, height, dpr, painter, skipPaperGrain, cacheKey);
+  if (!canvas) return null;
 
-  ctx.save();
-  ctx.scale(dpr, dpr);
-  painter(ctx, width, height);
-  if (!skipPaperGrain) {
-    applyPaperGrain(ctx, width, height, 0.22);
-  }
-  ctx.restore();
-
-  if (staticLayerCache.size > 160) {
+  if (staticLayerCache.size > 220) {
     const firstKey = staticLayerCache.keys().next().value;
     if (firstKey) staticLayerCache.delete(firstKey);
   }
@@ -323,307 +592,495 @@ export function getOrCreateCachedCanvas(
   return canvas;
 }
 
-// Paint a multi-lobed organic watercolor cloud cluster
-export function paintWatercolorCloud(
+function paintStackedGlowWashes(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  baseRadius: number,
+  haloColor: string,
+  rimColor: string,
+  seed: number,
+  baseAlpha = 0.14
+): void {
+  const rings = [
+    { scale: 1.55, alpha: baseAlpha * 0.72, edgeAlpha: 0.08, s: seed + 1 },
+    { scale: 1.32, alpha: baseAlpha * 0.9, edgeAlpha: 0.1, s: seed + 11 },
+    { scale: 1.12, alpha: baseAlpha * 1.12, edgeAlpha: 0.12, s: seed + 23 },
+  ];
+  for (const ring of rings) {
+    paintOrganicBlob(ctx, cx, cy, baseRadius * ring.scale, baseRadius * ring.scale * 0.96, ring.s, {
+      fill: haloColor,
+      edgeColor: rimColor,
+      glazes: 1,
+      baseAlpha: ring.alpha,
+      edgeAlpha: ring.edgeAlpha,
+      edgeWidth: 0.85,
+      roughness: 0.24,
+      subdivisions: 2,
+      innerLift: false,
+    });
+  }
+}
+
+// Paint moon with crescent nibble cleanly on an isolated transparent canvas (NO dark ring outline!)
+function paintIsolatedMoonSprite(
+  radius: number,
+  moonPhase: number,
+  pal: ResolvedScenePalette,
+  seed: number,
+  forceCrescent: boolean,
+  withHalo: boolean
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const box = Math.ceil(radius * 4.4);
+  const canvas = document.createElement('canvas');
+  canvas.width = box;
+  canvas.height = box;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, box, box);
+  const cx = box / 2;
+  const cy = box / 2;
+
+  if (withHalo) {
+    paintStackedGlowWashes(ctx, cx, cy, radius * 1.18, pal.moonHalo, pal.cloudRim, seed + 5, 0.13);
+  }
+
+  // Painted cream moon disc (transparent destination-out cut carves shadow cleanly)
+  paintOrganicBlob(ctx, cx, cy, radius, radius, seed + 2, {
+    fill: pal.moonCream,
+    bleedColor: '#FFFFFF',
+    glazes: 2,
+    baseAlpha: 0.56,
+    roughness: 0.1,
+    subdivisions: 2,
+    innerLift: false,
+  });
+
+  if (forceCrescent) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = '#000000';
+    ctx.globalAlpha = 0.98;
+    ctx.beginPath();
+    ctx.arc(cx + radius * 0.42, cy - radius * 0.16, radius * 0.82, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  } else {
+    const p = ((moonPhase % 1) + 1) % 1;
+    const fullness = (1 - Math.cos(2 * Math.PI * p)) / 2;
+    if (fullness < 0.93) {
+      const sign = p < 0.5 ? -1 : 1;
+      const offsetFrac = 0.22 + fullness * 1.18;
+      ctx.save();
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.fillStyle = '#000000';
+      ctx.globalAlpha = 0.96;
+      ctx.beginPath();
+      ctx.arc(cx + sign * radius * offsetFrac, cy - radius * 0.1, radius * 0.94, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  assertCanvasCornersTransparent(canvas, 'isolatedMoon');
+  return canvas;
+}
+
+function paintSplashStar(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  r: number,
+  color: string,
+  alpha: number,
+  seed: number
+): void {
+  const rng = createSeededRng(seed);
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.globalAlpha = alpha;
+  ctx.beginPath();
+  ctx.ellipse(
+    x + (rng() - 0.5) * 0.8,
+    y + (rng() - 0.5) * 0.8,
+    r * (0.9 + rng() * 0.45),
+    r * (0.75 + rng() * 0.45),
+    rng() * Math.PI,
+    0,
+    Math.PI * 2
+  );
+  ctx.fill();
+  ctx.restore();
+}
+
+// Multi-lobed cloud sprite painted with at most 4 washes & OKLab palette
+type CloudWashTone = 'light' | 'mid' | 'storm' | 'night';
+
+function paintWatercolorCloud(
   ctx: CanvasRenderingContext2D,
   cx: number,
   cy: number,
   scale: number,
   seed: number,
-  tone: 'light' | 'mid' | 'storm'
+  tone: CloudWashTone,
+  pal: ResolvedScenePalette,
+  options?: { drawPencil?: boolean; maxWashes?: boolean }
 ): void {
   const fillPrimary =
-    tone === 'storm' ? P.slateMid : tone === 'mid' ? P.slateLight : P.skyLight;
-  const bleed =
-    tone === 'storm' ? P.slateDeep : tone === 'mid' ? P.skyMid : P.butterLight;
+    tone === 'storm'
+      ? pal.cloudRim
+      : tone === 'night'
+        ? pal.cloudFill
+        : tone === 'mid'
+          ? pal.cloudFill
+          : pal.cloudFill;
   const edge =
-    tone === 'storm' ? P.slateDeep : tone === 'mid' ? P.slateMid : P.skyMid;
+    tone === 'storm'
+      ? pal.trees
+      : tone === 'night'
+        ? pal.cloudRim
+        : pal.cloudRim;
 
-  // Main upper lobe
-  paintOrganicBlob(ctx, cx, cy - 3 * scale, 13 * scale, 8.5 * scale, seed + 1, {
+  const glazes = options?.maxWashes ? 1 : 2;
+  paintOrganicBlob(ctx, cx, cy - 2.6 * scale, 12.5 * scale, 8 * scale, seed + 1, {
     fill: fillPrimary,
-    bleedColor: bleed,
     edgeColor: edge,
-    glazes: 4,
-    baseAlpha: 0.24,
-    edgeAlpha: 0.2,
-    edgeWidth: 1.1,
+    glazes,
+    baseAlpha: tone === 'night' ? 0.55 : 0.46,
+    edgeAlpha: tone === 'night' ? 0.36 : 0.28,
+    edgeWidth: 0.95,
+    innerLift: false,
   });
-  // Left shoulder lobe
-  paintOrganicBlob(ctx, cx - 10 * scale, cy + 2 * scale, 9.5 * scale, 6.5 * scale, seed + 2, {
+  paintOrganicBlob(ctx, cx - 9.2 * scale, cy + 2 * scale, 9 * scale, 6 * scale, seed + 2, {
     fill: fillPrimary,
     edgeColor: edge,
-    glazes: 4,
-    baseAlpha: 0.22,
-    edgeAlpha: 0.18,
-    edgeWidth: 1.0,
+    glazes: 1,
+    baseAlpha: tone === 'night' ? 0.5 : 0.42,
+    edgeAlpha: 0.25,
+    edgeWidth: 0.85,
+    innerLift: false,
   });
-  // Right lobe
-  paintOrganicBlob(ctx, cx + 10.5 * scale, cy + 2.5 * scale, 10 * scale, 6.5 * scale, seed + 3, {
+  paintOrganicBlob(ctx, cx + 9.8 * scale, cy + 2.2 * scale, 9.5 * scale, 6 * scale, seed + 3, {
     fill: fillPrimary,
-    bleedColor: tone === 'storm' ? P.terracottaLight : bleed,
     edgeColor: edge,
-    glazes: 4,
-    baseAlpha: 0.22,
-    edgeAlpha: 0.18,
-    edgeWidth: 1.0,
+    glazes: 1,
+    baseAlpha: tone === 'night' ? 0.5 : 0.42,
+    edgeAlpha: 0.25,
+    edgeWidth: 0.85,
+    innerLift: false,
   });
 
-  // Soft pencil underside sketch
-  drawPencilPath(
+  // Unpainted/lifted top-left cloud crown reserve
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-out';
+  const rng = createSeededRng(seed + 44);
+  const reserve = subdividePolygon(
+    makeEllipsePolygon(cx - 2 * scale, cy - 4.8 * scale, 7.2 * scale, 3.2 * scale, 8, rng, 0.2),
+    1,
+    0.2,
+    rng
+  );
+  traceClosedPath(ctx, reserve);
+  ctx.globalAlpha = 0.26;
+  ctx.fillStyle = '#000000';
+  ctx.fill();
+  ctx.restore();
+
+  if (options?.drawPencil) {
+    drawBrokenPencilPath(
+      ctx,
+      [
+        { x: cx - 15 * scale, y: cy + 8 * scale },
+        { x: cx - 4 * scale, y: cy + 9.2 * scale },
+        { x: cx + 7 * scale, y: cy + 8.6 * scale },
+        { x: cx + 15 * scale, y: cy + 7.2 * scale },
+      ],
+      seed + 9,
+      {
+        color: pal.pencilInk,
+        width: Math.max(0.75, 0.9 * scale),
+        alpha: 0.42,
+      }
+    );
+  }
+}
+
+function paintSimpleTreeSilhouette(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  baseY: number,
+  height: number,
+  rx: number,
+  ry: number,
+  pal: ResolvedScenePalette,
+  seed: number,
+  lean = 0,
+  drawPencil = true
+): void {
+  // Thin dark botanical trunk + 1–2 branches
+  drawBrokenPencilPath(
     ctx,
     [
-      { x: cx - 16 * scale, y: cy + 7 * scale },
-      { x: cx - 5 * scale, y: cy + 8.5 * scale },
-      { x: cx + 7 * scale, y: cy + 8 * scale },
-      { x: cx + 16 * scale, y: cy + 6.5 * scale },
+      { x, y: baseY + 6 },
+      { x: x + lean * 0.4, y: baseY - height * 0.45 },
+      { x: x + lean * 0.85, y: baseY - height * 0.85 },
     ],
-    seed + 9,
-    {
-      color: tone === 'storm' ? P.slateDeep : P.inkPencil,
-      width: Math.max(0.8, 1.05 * scale),
-      alpha: 0.56,
-    }
+    seed + 1,
+    { color: pal.trees, width: Math.max(1.2, rx * 0.14), alpha: 0.9, breakProb: 0 }
   );
-}
+  drawBrokenPencilPath(
+    ctx,
+    [
+      { x: x + lean * 0.42, y: baseY - height * 0.45 },
+      { x: x + rx * 0.42 + lean * 0.7, y: baseY - height * 0.72 },
+    ],
+    seed + 3,
+    { color: pal.trees, width: 0.95, alpha: 0.8, breakProb: 0.05 }
+  );
 
-// Paint organic watercolor sun or moon disc with wet-in-wet halo
-export function paintWatercolorOrb(
-  ctx: CanvasRenderingContext2D,
-  cx: number,
-  cy: number,
-  r: number,
-  seed: number,
-  mode: 'sun' | 'sunrise' | 'sunset' | 'moon'
-): void {
-  if (mode === 'moon') {
-    paintOrganicBlob(ctx, cx, cy, r * 1.45, r * 1.45, seed + 1, {
-      fill: P.skyLight,
-      glazes: 3,
-      baseAlpha: 0.22,
-    });
-    paintOrganicBlob(ctx, cx, cy, r * 0.95, r * 0.95, seed + 2, {
-      fill: P.butterLight,
-      edgeColor: P.slateMid,
-      glazes: 4,
-      baseAlpha: 0.28,
-      edgeAlpha: 0.2,
-      edgeWidth: 1,
-    });
-    // Crescent shadow nibble with paper ivory
-    ctx.save();
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = P.paperIvory;
-    ctx.globalAlpha = 0.85;
-    ctx.beginPath();
-    ctx.arc(cx + r * 0.36, cy - r * 0.18, r * 0.72, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    drawPencilArc(ctx, cx, cy, r * 0.88, 0.7, 5.1, seed + 5, {
-      color: P.slateDeep,
-      width: 1.05,
-      alpha: 0.65,
-    });
-    return;
-  }
-
-  const haloFill =
-    mode === 'sunset' ? P.terracottaLight : mode === 'sunrise' ? P.butterLight : P.butterLight;
-  const coreFill =
-    mode === 'sunset' ? P.terracottaMid : mode === 'sunrise' ? P.butterMid : P.butterMid;
-  const edge = mode === 'sunset' ? P.terracottaDeep : P.butterDeep;
-
-  paintOrganicBlob(ctx, cx, cy, r * 1.65, r * 1.65, seed + 1, {
-    fill: haloFill,
+  // Dark silhouette crown (NO bright mint lollipops)
+  const crownX = x + lean * 0.85;
+  const crownY = baseY - height * 0.94;
+  paintOrganicBlob(ctx, crownX, crownY, rx, ry, seed + 5, {
+    fill: pal.trees,
+    edgeColor: pal.trees,
     glazes: 3,
-    baseAlpha: 0.2,
-  });
-  paintOrganicBlob(ctx, cx, cy, r, r, seed + 2, {
-    fill: coreFill,
-    bleedColor: mode === 'sunset' ? P.butterMid : P.terracottaLight,
-    edgeColor: edge,
-    glazes: 5,
-    baseAlpha: 0.24,
-    edgeAlpha: 0.24,
-    edgeWidth: 1.15,
+    baseAlpha: 0.62,
+    edgeAlpha: 0.42,
+    edgeWidth: 1.0,
+    roughness: 0.28,
+    subdivisions: 2,
+    innerLift: false,
   });
 
-  drawPencilArc(ctx, cx, cy, r * 0.86, 0.2, Math.PI * 1.85, seed + 4, {
-    color: mode === 'sunset' ? P.terracottaDeep : P.inkPencil,
-    width: 0.95,
-    alpha: 0.58,
-  });
+  if (drawPencil) {
+    drawBrokenPencilPath(
+      ctx,
+      [
+        { x: crownX - rx * 0.85, y: crownY + ry * 0.2 },
+        { x: crownX - rx * 0.25, y: crownY - ry * 0.85 },
+        { x: crownX + rx * 0.72, y: crownY - ry * 0.45 },
+        { x: crownX + rx * 0.88, y: crownY + ry * 0.3 },
+      ],
+      seed + 17,
+      { color: pal.pencilInk, width: 0.8, alpha: 0.4, breakProb: 0.22 }
+    );
+  }
 }
 
-// Draw a delicate botanical hillside + sage foliage vignette for Hero scenes
-export function paintBotanicalHillside(
+function paintRainDrop(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  len: number,
+  color: string,
+  width: number,
+  alpha: number
+): void {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = 'round';
+  ctx.globalAlpha = alpha;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x - len * 0.24, y + len);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// Paint static base layer for Weather Icons (44–48px visual, 3x supersampled, max 4 washes, pencil only >= 48px)
+export function paintForecastStaticLayerFromScene(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  condition: WatercolorCondition,
-  seed: number
+  scene: SceneState,
+  visualSize = w
 ): void {
-  const isSnow = condition === 'snow' || condition === 'snowShowers';
-  const isStorm = condition === 'thunderstorms' || condition === 'heavyRain';
-  const hillFill = isSnow ? P.skyLight : isStorm ? P.earthLight : P.sageLight;
-  const hillBleed = isSnow ? P.slateLight : isStorm ? P.sageMid : P.sageMid;
-  const hillEdge = isSnow ? P.slateMid : P.sageDeep;
-
-  const hillPoly: Point2D[] = [
-    { x: w * 0.06, y: h * 0.86 },
-    { x: w * 0.26, y: h * 0.72 },
-    { x: w * 0.52, y: h * 0.77 },
-    { x: w * 0.78, y: h * 0.69 },
-    { x: w * 0.94, y: h * 0.82 },
-    { x: w * 0.88, y: h * 0.93 },
-    { x: w * 0.14, y: h * 0.94 },
-  ];
-
-  paintWatercolorWash(ctx, hillPoly, seed + 30, {
-    fill: hillFill,
-    bleedColor: hillBleed,
-    edgeColor: hillEdge,
-    glazes: 4,
-    baseAlpha: isSnow ? 0.18 : 0.24,
-    edgeAlpha: 0.22,
-    edgeWidth: 1.2,
-    roughness: 0.24,
-  });
-
-  // Fine pencil contour ridge
-  drawPencilPath(
+  const condition = mapSceneToCondition(scene);
+  paintForecastStaticLayer(
     ctx,
-    [
-      { x: w * 0.08, y: h * 0.85 },
-      { x: w * 0.27, y: h * 0.72 },
-      { x: w * 0.53, y: h * 0.78 },
-      { x: w * 0.79, y: h * 0.70 },
-      { x: w * 0.93, y: h * 0.81 },
-    ],
-    seed + 31,
-    { color: P.inkWalnut, width: 1.0, alpha: 0.62 }
+    w,
+    h,
+    condition,
+    scene.isDay,
+    scene.paperTone,
+    scene.moonPhase,
+    scene.sunElevation,
+    visualSize
   );
-
-  // Small watercolor foliage cluster & slender pencil tree trunk on right ridge
-  const treeX = w * 0.77;
-  const treeBaseY = h * 0.73;
-  drawPencilPath(
-    ctx,
-    [
-      { x: treeX, y: treeBaseY + 12 },
-      { x: treeX - 1, y: treeBaseY - 10 },
-      { x: treeX - 7, y: treeBaseY - 22 },
-    ],
-    seed + 32,
-    { color: P.inkUmber, width: 1.25, alpha: 0.68 }
-  );
-  drawPencilPath(
-    ctx,
-    [
-      { x: treeX - 0.5, y: treeBaseY - 8 },
-      { x: treeX + 7, y: treeBaseY - 19 },
-    ],
-    seed + 33,
-    { color: P.inkUmber, width: 1.0, alpha: 0.62 }
-  );
-
-  // Leafy canopy wash (unless winter snow)
-  if (!isSnow) {
-    paintOrganicBlob(ctx, treeX - 1, treeBaseY - 22, 16, 12, seed + 34, {
-      fill: isStorm ? P.slateMid : P.sageMid,
-      bleedColor: condition === 'sunset' ? P.terracottaLight : P.sageLight,
-      edgeColor: P.sageDeep,
-      glazes: 4,
-      baseAlpha: 0.24,
-      edgeAlpha: 0.2,
-    });
-  }
 }
 
-// Paint static base layer for Tier B (Forecast 36–40px) across all 15 conditions
 export function paintForecastStaticLayer(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
   condition: WatercolorCondition,
-  isDay: boolean
+  isDay: boolean,
+  paperTone: TimeOfDayTone = 'day',
+  moonPhase = 0.25,
+  sunElevation = isDay ? 0.5 : -0.45,
+  visualSize = w
 ): void {
   const cx = w / 2;
   const cy = h / 2;
-  const seed = hashString(`forecast:${condition}:${isDay}`);
+  const seed = hashString(`forecast:${condition}:${isDay}:${paperTone}`);
+  const pal = resolveScenePalette(sunElevation, isDay, condition);
+  const allowPencil = visualSize >= 48;
 
   switch (condition) {
     case 'clear': {
-      paintWatercolorOrb(ctx, cx, cy, w * 0.24, seed, isDay ? 'sun' : 'moon');
-      if (isDay) {
-        const rays = 8;
-        for (let i = 0; i < rays; i++) {
-          const a = (i / rays) * Math.PI * 2;
-          drawPencilPath(
-            ctx,
-            [
-              { x: cx + Math.cos(a) * w * 0.3, y: cy + Math.sin(a) * w * 0.3 },
-              { x: cx + Math.cos(a) * w * 0.4, y: cy + Math.sin(a) * w * 0.4 },
-            ],
-            seed + i,
-            { color: P.inkPencil, width: 0.9, alpha: 0.65 }
+      if (!isDay) {
+        // "Açık Gece": cream #F1E6C8 crescent over pale indigo #8E9BB8 wash + 2 tiny splash stars (NO ringed disc)
+        paintOrganicBlob(ctx, cx, cy, w * 0.34, h * 0.34, seed + 1, {
+          fill: pal.moonHalo,
+          glazes: 2,
+          baseAlpha: 0.16,
+          roughness: 0.22,
+          innerLift: false,
+        });
+        const moonCanvas = paintIsolatedMoonSprite(
+          w * 0.22,
+          moonPhase,
+          pal,
+          seed + 3,
+          true, // Conventional crisp crescent on night icons
+          false
+        );
+        if (moonCanvas) {
+          ctx.drawImage(
+            moonCanvas,
+            cx - moonCanvas.width / 2,
+            cy - moonCanvas.height / 2
           );
+        }
+        // 2 tiny dropped splash stars
+        paintSplashStar(ctx, cx - w * 0.24, cy - h * 0.2, w * 0.032, pal.moonCream, 0.92, seed + 9);
+        paintSplashStar(ctx, cx + w * 0.23, cy + h * 0.22, w * 0.026, pal.moonCream, 0.86, seed + 12);
+      } else {
+        // Daytime Clear Sun (<= 3 washes, pencil rays only >= 48px)
+        paintOrganicBlob(ctx, cx, cy, w * 0.33, h * 0.33, seed + 1, {
+          fill: pal.sunHalo,
+          glazes: 1,
+          baseAlpha: 0.28,
+          innerLift: false,
+        });
+        paintOrganicBlob(ctx, cx, cy, w * 0.21, h * 0.21, seed + 2, {
+          fill: pal.sunCore,
+          edgeColor: '#C9A449',
+          glazes: 2,
+          baseAlpha: 0.45,
+          edgeAlpha: 0.34,
+          edgeWidth: 1.0,
+          innerLift: true,
+        });
+        if (allowPencil) {
+          const rays = 8;
+          for (let i = 0; i < rays; i++) {
+            const a = (i / rays) * Math.PI * 2;
+            drawBrokenPencilPath(
+              ctx,
+              [
+                { x: cx + Math.cos(a) * w * 0.28, y: cy + Math.sin(a) * w * 0.28 },
+                { x: cx + Math.cos(a) * w * 0.38, y: cy + Math.sin(a) * w * 0.38 },
+              ],
+              seed + i,
+              { color: pal.pencilInk, width: 0.85, alpha: 0.5, breakProb: 0 }
+            );
+          }
         }
       }
       break;
     }
 
-    case 'mainlyClear': {
-      paintWatercolorOrb(ctx, cx + w * 0.08, cy - h * 0.06, w * 0.21, seed, isDay ? 'sun' : 'moon');
-      paintWatercolorCloud(ctx, cx - w * 0.1, cy + h * 0.16, w / 68, seed + 50, 'light');
-      break;
-    }
-
+    case 'mainlyClear':
     case 'partlyCloudy': {
-      paintWatercolorOrb(ctx, cx + w * 0.15, cy - h * 0.14, w * 0.19, seed, isDay ? 'sun' : 'moon');
-      paintWatercolorCloud(ctx, cx - w * 0.04, cy + h * 0.1, w / 52, seed + 60, 'light');
+      const orbX = condition === 'mainlyClear' ? cx + w * 0.1 : cx + w * 0.14;
+      const orbY = condition === 'mainlyClear' ? cy - h * 0.08 : cy - h * 0.13;
+      const orbR = w * 0.18;
+
+      if (!isDay) {
+        const moonCanvas = paintIsolatedMoonSprite(orbR, moonPhase, pal, seed + 2, true, false);
+        if (moonCanvas) {
+          ctx.drawImage(moonCanvas, orbX - moonCanvas.width / 2, orbY - moonCanvas.height / 2);
+        }
+        paintSplashStar(ctx, cx - w * 0.26, cy - h * 0.22, w * 0.025, pal.moonCream, 0.85, seed + 8);
+      } else {
+        paintOrganicBlob(ctx, orbX, orbY, orbR, orbR, seed + 2, {
+          fill: pal.sunCore,
+          edgeColor: '#C9A449',
+          glazes: 2,
+          baseAlpha: 0.45,
+          edgeAlpha: 0.3,
+          edgeWidth: 0.9,
+          innerLift: false,
+        });
+      }
+
+      const cloudScale = condition === 'mainlyClear' ? w / 68 : w / 54;
+      paintWatercolorCloud(
+        ctx,
+        cx - w * 0.06,
+        cy + h * 0.12,
+        cloudScale,
+        seed + 55,
+        isDay ? 'light' : 'night',
+        pal,
+        { drawPencil: allowPencil, maxWashes: true }
+      );
       break;
     }
 
-    case 'cloudy': {
-      paintWatercolorCloud(ctx, cx + w * 0.1, cy - h * 0.08, w / 58, seed + 70, 'light');
-      paintWatercolorCloud(ctx, cx - w * 0.06, cy + h * 0.08, w / 50, seed + 75, 'mid');
-      break;
-    }
-
+    case 'cloudy':
     case 'overcast': {
-      paintOrganicBlob(ctx, cx, cy - h * 0.04, w * 0.4, h * 0.26, seed + 80, {
-        fill: P.slateLight,
-        bleedColor: P.slateMid,
-        edgeColor: P.slateDeep,
-        glazes: 4,
-        baseAlpha: 0.25,
-        edgeAlpha: 0.2,
-      });
-      paintWatercolorCloud(ctx, cx - w * 0.04, cy + h * 0.05, w / 50, seed + 85, 'mid');
+      paintWatercolorCloud(
+        ctx,
+        cx + w * 0.08,
+        cy - h * 0.07,
+        w / 58,
+        seed + 70,
+        isDay ? 'mid' : 'night',
+        pal,
+        { drawPencil: allowPencil, maxWashes: true }
+      );
+      paintWatercolorCloud(
+        ctx,
+        cx - w * 0.06,
+        cy + h * 0.08,
+        w / 52,
+        seed + 75,
+        condition === 'overcast' ? 'storm' : isDay ? 'mid' : 'night',
+        pal,
+        { drawPencil: allowPencil, maxWashes: true }
+      );
       break;
     }
 
     case 'fog': {
       for (let i = 0; i < 3; i++) {
         const y = h * (0.34 + i * 0.16);
-        paintOrganicBlob(ctx, cx + (i % 2 === 0 ? -2 : 2), y, w * 0.34, h * 0.09, seed + 90 + i, {
-          fill: i === 1 ? P.sageLight : P.skyLight,
-          edgeColor: P.slateMid,
-          glazes: 3,
-          baseAlpha: 0.24,
-          edgeAlpha: 0.16,
+        paintOrganicBlob(ctx, cx + (i % 2 === 0 ? -2 : 2), y, w * 0.31, h * 0.085, seed + 90 + i, {
+          fill: isDay ? pal.skyMid : pal.cloudFill,
+          edgeColor: pal.cloudRim,
+          glazes: 1,
+          baseAlpha: isDay ? 0.36 : 0.42,
+          edgeAlpha: 0.22,
+          innerLift: false,
         });
-        drawPencilPath(
-          ctx,
-          [
-            { x: w * 0.18, y },
-            { x: w * 0.5, y: y + (i % 2 === 0 ? -1.2 : 1.2) },
-            { x: w * 0.82, y },
-          ],
-          seed + 95 + i,
-          { color: P.inkPencil, width: 0.95, alpha: 0.65 }
-        );
+        if (allowPencil) {
+          drawBrokenPencilPath(
+            ctx,
+            [
+              { x: w * 0.2, y },
+              { x: w * 0.5, y: y + (i % 2 === 0 ? -1.1 : 1.1) },
+              { x: w * 0.8, y },
+            ],
+            seed + 95 + i,
+            { color: pal.pencilInk, width: 0.85, alpha: 0.45 }
+          );
+        }
       }
       break;
     }
@@ -631,25 +1088,24 @@ export function paintForecastStaticLayer(
     case 'drizzle':
     case 'lightRain':
     case 'heavyRain': {
-      const tone = condition === 'heavyRain' ? 'storm' : 'mid';
-      paintWatercolorCloud(ctx, cx, cy - h * 0.1, w / 52, seed + 100, tone);
+      const tone: CloudWashTone = condition === 'heavyRain' ? 'storm' : isDay ? 'mid' : 'night';
+      paintWatercolorCloud(ctx, cx, cy - h * 0.11, w / 54, seed + 100, tone, pal, {
+        drawPencil: allowPencil,
+        maxWashes: true,
+      });
       const count = condition === 'drizzle' ? 3 : condition === 'lightRain' ? 4 : 5;
+      const len = condition === 'drizzle' ? h * 0.11 : condition === 'heavyRain' ? h * 0.23 : h * 0.17;
       for (let i = 0; i < count; i++) {
-        const rx = w * (0.26 + (i / Math.max(count - 1, 1)) * 0.48);
-        const startY = h * 0.62;
-        const len = condition === 'drizzle' ? h * 0.12 : condition === 'heavyRain' ? h * 0.24 : h * 0.18;
-        drawPencilPath(
+        const rx = w * (0.28 + (i / Math.max(count - 1, 1)) * 0.44);
+        const startY = h * 0.6;
+        paintRainDrop(
           ctx,
-          [
-            { x: rx, y: startY },
-            { x: rx - 2.5, y: startY + len },
-          ],
-          seed + 110 + i,
-          {
-            color: condition === 'heavyRain' ? P.slateDeep : P.skyDeep,
-            width: condition === 'heavyRain' ? 1.2 : 0.95,
-            alpha: 0.78,
-          }
+          rx,
+          startY + (i % 2) * 1.5,
+          len,
+          pal.rain,
+          condition === 'heavyRain' ? 1.55 : 1.25,
+          condition === 'drizzle' ? 0.68 : 0.88
         );
       }
       break;
@@ -657,610 +1113,944 @@ export function paintForecastStaticLayer(
 
     case 'snow':
     case 'snowShowers': {
-      paintWatercolorCloud(ctx, cx, cy - h * 0.1, w / 54, seed + 120, 'light');
+      paintWatercolorCloud(
+        ctx,
+        cx,
+        cy - h * 0.11,
+        w / 54,
+        seed + 120,
+        isDay ? 'light' : 'night',
+        pal,
+        { drawPencil: allowPencil, maxWashes: true }
+      );
       const flakes = condition === 'snowShowers' ? 5 : 4;
       for (let i = 0; i < flakes; i++) {
-        const fx = w * (0.26 + (i / Math.max(flakes - 1, 1)) * 0.48);
-        const fy = h * (0.68 + (i % 2) * 0.12);
-        paintOrganicBlob(ctx, fx, fy, 2.2, 2.2, seed + 125 + i, {
-          fill: P.skyLight,
-          edgeColor: P.slateMid,
-          glazes: 2,
-          baseAlpha: 0.35,
-          edgeAlpha: 0.3,
-          edgeWidth: 0.7,
-        });
-        drawPencilPath(
-          ctx,
-          [
-            { x: fx - 2, y: fy },
-            { x: fx + 2, y: fy },
-          ],
-          seed + 135 + i,
-          { color: P.inkPencil, width: 0.85, alpha: 0.7 }
-        );
-        drawPencilPath(
-          ctx,
-          [
-            { x: fx, y: fy - 2 },
-            { x: fx, y: fy + 2 },
-          ],
-          seed + 145 + i,
-          { color: P.inkPencil, width: 0.85, alpha: 0.7 }
-        );
+        const fx = w * (0.27 + (i / Math.max(flakes - 1, 1)) * 0.46);
+        const fy = h * (0.67 + (i % 2) * 0.11);
+        paintSplashStar(ctx, fx, fy, w * 0.042, pal.moonCream, 0.92, seed + 125 + i);
       }
       break;
     }
 
     case 'thunderstorms': {
-      paintWatercolorCloud(ctx, cx, cy - h * 0.12, w / 52, seed + 150, 'storm');
-      paintOrganicBlob(ctx, cx, cy + h * 0.18, w * 0.16, h * 0.16, seed + 152, {
-        fill: P.terracottaLight,
-        glazes: 3,
-        baseAlpha: 0.25,
+      paintWatercolorCloud(ctx, cx, cy - h * 0.13, w / 54, seed + 150, 'storm', pal, {
+        drawPencil: allowPencil,
+        maxWashes: true,
       });
-      drawPencilPath(
-        ctx,
-        [
-          { x: cx + 2, y: h * 0.54 },
-          { x: cx - 4, y: h * 0.7 },
-          { x: cx + 2, y: h * 0.7 },
-          { x: cx - 3, y: h * 0.88 },
-        ],
-        seed + 155,
-        { color: P.terracottaDeep, width: 1.45, alpha: 0.9 }
-      );
+      ctx.save();
+      ctx.strokeStyle = pal.lightning;
+      ctx.lineWidth = Math.max(1.5, w * 0.042);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.globalAlpha = 0.96;
+      ctx.beginPath();
+      ctx.moveTo(cx + w * 0.04, h * 0.51);
+      ctx.lineTo(cx - w * 0.07, h * 0.68);
+      ctx.lineTo(cx + w * 0.05, h * 0.68);
+      ctx.lineTo(cx - w * 0.05, h * 0.85);
+      ctx.stroke();
+      ctx.restore();
       break;
     }
 
     case 'windy': {
-      paintWatercolorCloud(ctx, cx - w * 0.08, cy - h * 0.12, w / 64, seed + 160, 'light');
+      paintWatercolorCloud(
+        ctx,
+        cx - w * 0.08,
+        cy - h * 0.12,
+        w / 64,
+        seed + 160,
+        isDay ? 'light' : 'night',
+        pal,
+        { drawPencil: allowPencil, maxWashes: true }
+      );
       for (let i = 0; i < 2; i++) {
-        const y = h * (0.56 + i * 0.16);
-        drawPencilPath(
+        const y = h * (0.56 + i * 0.15);
+        drawBrokenPencilPath(
           ctx,
           [
-            { x: w * 0.16, y },
-            { x: w * 0.48, y: y - 2.5 },
-            { x: w * 0.78, y: y + 1 },
-            { x: w * 0.84, y: y - 4 },
+            { x: w * 0.18, y },
+            { x: w * 0.48, y: y - 2.2 },
+            { x: w * 0.76, y: y + 0.8 },
+            { x: w * 0.82, y: y - 3.2 },
           ],
           seed + 162 + i,
-          { color: P.skyDeep, width: 1.15, alpha: 0.76 }
+          { color: pal.rain, width: 1.15, alpha: 0.78, breakProb: 0 }
         );
       }
-      // Small sage leaf swept in breeze
-      paintOrganicBlob(ctx, w * 0.76, h * 0.34, 4.2, 2.3, seed + 168, {
-        fill: P.sageMid,
-        edgeColor: P.sageDeep,
-        glazes: 3,
-        baseAlpha: 0.3,
-        edgeAlpha: 0.28,
-      });
       break;
     }
 
     case 'sunrise':
     case 'sunset': {
-      const mode = condition === 'sunrise' ? 'sunrise' : 'sunset';
-      paintWatercolorOrb(ctx, cx, h * 0.62, w * 0.22, seed + 170, mode);
+      const sunY = h * 0.62;
+      paintOrganicBlob(ctx, cx, sunY, w * 0.3, h * 0.28, seed + 170, {
+        fill: pal.sunHalo,
+        glazes: 1,
+        baseAlpha: 0.28,
+        innerLift: false,
+      });
+      paintOrganicBlob(ctx, cx, sunY, w * 0.2, h * 0.2, seed + 172, {
+        fill: condition === 'sunset' ? '#D97B55' : pal.sunCore,
+        edgeColor: '#9E5338',
+        glazes: 2,
+        baseAlpha: 0.48,
+        edgeAlpha: 0.32,
+        innerLift: false,
+      });
+      // Erase below horizon cleanly to transparent alpha (NO opaque fillRect!)
       ctx.save();
-      ctx.fillStyle = P.paperIvory;
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.fillStyle = '#000000';
       ctx.fillRect(0, h * 0.66, w, h * 0.34);
       ctx.restore();
-      drawPencilPath(
-        ctx,
-        [
-          { x: w * 0.14, y: h * 0.66 },
-          { x: w * 0.86, y: h * 0.66 },
-        ],
-        seed + 175,
-        { color: P.inkWalnut, width: 1.1, alpha: 0.72 }
-      );
+
+      if (allowPencil) {
+        drawBrokenPencilPath(
+          ctx,
+          [
+            { x: w * 0.16, y: h * 0.66 },
+            { x: w * 0.84, y: h * 0.66 },
+          ],
+          seed + 175,
+          { color: pal.pencilInk, width: 1.0, alpha: 0.56, breakProb: 0 }
+        );
+      } else {
+        ctx.save();
+        ctx.strokeStyle = pal.cloudRim;
+        ctx.lineWidth = 1.0;
+        ctx.globalAlpha = 0.55;
+        ctx.beginPath();
+        ctx.moveTo(w * 0.18, h * 0.66);
+        ctx.lineTo(w * 0.82, h * 0.66);
+        ctx.stroke();
+        ctx.restore();
+      }
       break;
     }
   }
 }
 
-// Paint static base layer for Tier C (Detail symbols 28px)
 export function paintDetailStaticLayer(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  symbol: DetailSymbolType
+  symbol: DetailSymbolType,
+  paperTone: TimeOfDayTone = 'day',
+  visualSize = w
 ): void {
   const cx = w / 2;
   const cy = h / 2;
-  const seed = hashString(`detail:${symbol}`);
+  const seed = hashString(`detail:${symbol}:${paperTone}`);
+  const isDay = paperTone !== 'night';
+  const pal = resolveScenePalette(isDay ? 0.5 : -0.4, isDay, 'clear');
+  const allowPencil = visualSize >= 48;
 
   switch (symbol) {
     case 'humidity': {
       const dropPoly: Point2D[] = [
-        { x: cx, y: h * 0.16 },
-        { x: cx + w * 0.22, y: h * 0.56 },
-        { x: cx + w * 0.18, y: h * 0.78 },
-        { x: cx, y: h * 0.85 },
-        { x: cx - w * 0.18, y: h * 0.78 },
-        { x: cx - w * 0.22, y: h * 0.56 },
+        { x: cx, y: h * 0.18 },
+        { x: cx + w * 0.21, y: h * 0.56 },
+        { x: cx + w * 0.17, y: h * 0.77 },
+        { x: cx, y: h * 0.84 },
+        { x: cx - w * 0.17, y: h * 0.77 },
+        { x: cx - w * 0.21, y: h * 0.56 },
       ];
       paintWatercolorWash(ctx, dropPoly, seed, {
-        fill: P.skyMid,
-        bleedColor: P.skyLight,
-        edgeColor: P.skyDeep,
-        glazes: 4,
-        baseAlpha: 0.25,
-        edgeAlpha: 0.28,
-        edgeWidth: 1.05,
-        roughness: 0.16,
+        fill: pal.rain,
+        bleedColor: pal.skyMid,
+        edgeColor: pal.cloudRim,
+        glazes: 3,
+        baseAlpha: 0.34,
+        edgeAlpha: 0.34,
+        edgeWidth: 1.0,
+        roughness: 0.14,
       });
-      drawPencilPath(
-        ctx,
-        [
-          { x: cx, y: h * 0.18 },
-          { x: cx + w * 0.19, y: h * 0.58 },
-          { x: cx, y: h * 0.83 },
-          { x: cx - w * 0.19, y: h * 0.58 },
-          { x: cx, y: h * 0.18 },
-        ],
-        seed + 4,
-        { color: P.skyDeep, width: 0.95, alpha: 0.72 }
-      );
       break;
     }
 
-    case 'wind': {
-      paintForecastStaticLayer(ctx, w, h, 'windy', true);
+    case 'precip': {
+      paintForecastStaticLayer(ctx, w, h, 'lightRain', isDay, paperTone, 0.25, isDay ? 0.5 : -0.4, visualSize);
       break;
     }
 
-    case 'uv': {
-      paintForecastStaticLayer(ctx, w, h, 'clear', true);
+    case 'aqi': {
+      paintOrganicBlob(ctx, cx, cy, w * 0.26, h * 0.2, seed + 2, {
+        fill: isDay ? P.sageMid : pal.cloudFill,
+        bleedColor: pal.skyMid,
+        edgeColor: isDay ? P.sageDeep : pal.cloudRim,
+        glazes: 3,
+        baseAlpha: 0.36,
+        edgeAlpha: 0.28,
+        edgeWidth: 1.0,
+      });
+      if (allowPencil) {
+        drawBrokenPencilPath(
+          ctx,
+          [
+            { x: cx - w * 0.24, y: cy + h * 0.16 },
+            { x: cx, y: cy - h * 0.04 },
+            { x: cx + w * 0.22, y: cy - h * 0.16 },
+          ],
+          seed + 8,
+          { color: pal.pencilInk, width: 0.9, alpha: 0.5 }
+        );
+      }
       break;
     }
 
-    case 'sunrise': {
-      paintForecastStaticLayer(ctx, w, h, 'sunrise', true);
+    case 'wind':
+      paintForecastStaticLayer(ctx, w, h, 'windy', isDay, paperTone, 0.25, isDay ? 0.5 : -0.4, visualSize);
       break;
-    }
 
-    case 'sunset': {
-      paintForecastStaticLayer(ctx, w, h, 'sunset', false);
+    case 'uv':
+      paintForecastStaticLayer(ctx, w, h, 'clear', true, paperTone, 0.25, 0.5, visualSize);
       break;
-    }
+
+    case 'sunrise':
+      paintForecastStaticLayer(ctx, w, h, 'sunrise', true, paperTone, 0.25, 0.05, visualSize);
+      break;
+
+    case 'sunset':
+      paintForecastStaticLayer(ctx, w, h, 'sunset', false, paperTone, 0.25, -0.02, visualSize);
+      break;
   }
 }
 
-// Paint static background watercolor base for Tier A Hero Vignette
-export function paintHeroStaticLayer(
+// Wide Landscape Horizon Banner (`horizon`) vs Compact Beside-Temperature Emblem Vignette (`hero`)
+function paintStaticSceneBase(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  condition: WatercolorCondition,
-  isDay: boolean
+  scene: SceneState,
+  variant: 'hero' | 'horizon'
 ): void {
-  const seed = hashString(`hero:${condition}:${isDay}`);
+  const condition = mapSceneToCondition(scene);
+  const seed = hashString(quantizeSceneCacheKey(scene, variant));
+  const pal = resolveScenePalette(scene.sunElevation, scene.isDay, condition);
+  const showMoonInHero = !scene.isDay && scene.moonIlluminationPct >= 3;
 
-  // Sky wash atmosphere
-  const skyWash1 =
-    condition === 'thunderstorms' || condition === 'heavyRain'
-      ? P.slateMid
-      : condition === 'sunset'
-        ? P.terracottaLight
-        : condition === 'fog' || condition === 'overcast'
-          ? P.slateLight
-          : isDay
-            ? P.skyLight
-            : P.slateMid;
-
-  const skyWash2 =
-    condition === 'clear' || condition === 'mainlyClear'
-      ? P.butterLight
-      : condition === 'sunset'
-        ? P.butterMid
-        : condition === 'sunrise'
-          ? P.butterLight
-          : P.skyLight;
-
-  paintOrganicBlob(ctx, w * 0.44, h * 0.36, w * 0.36, h * 0.26, seed + 1, {
-    fill: skyWash1,
-    bleedColor: skyWash2,
-    edgeColor: condition === 'thunderstorms' ? P.slateDeep : P.skyMid,
-    glazes: 5,
-    baseAlpha: 0.18,
-    edgeAlpha: 0.12,
-    edgeWidth: 1.2,
-  });
-
-  paintOrganicBlob(ctx, w * 0.64, h * 0.3, w * 0.26, h * 0.2, seed + 2, {
-    fill: skyWash2,
-    glazes: 4,
-    baseAlpha: 0.2,
-  });
-
-  // Prominent sun / moon / horizon glow
-  if (
-    condition === 'clear' ||
-    condition === 'mainlyClear' ||
-    condition === 'partlyCloudy'
-  ) {
-    paintWatercolorOrb(
-      ctx,
-      condition === 'partlyCloudy' ? w * 0.34 : w * 0.56,
-      h * 0.33,
-      22,
-      seed + 10,
-      isDay ? 'sun' : 'moon'
-    );
-  } else if (condition === 'sunrise' || condition === 'sunset') {
-    paintWatercolorOrb(ctx, w * 0.45, h * 0.62, 26, seed + 11, condition);
-  }
-
-  // Static cloud layers behind animated wisps
-  if (
-    condition === 'partlyCloudy' ||
-    condition === 'cloudy' ||
-    condition === 'overcast' ||
-    condition === 'drizzle' ||
-    condition === 'lightRain' ||
-    condition === 'heavyRain' ||
-    condition === 'thunderstorms' ||
-    condition === 'snow' ||
-    condition === 'snowShowers'
-  ) {
-    const tone =
-      condition === 'thunderstorms' || condition === 'heavyRain'
-        ? 'storm'
-        : condition === 'overcast' || condition === 'lightRain'
-          ? 'mid'
-          : 'light';
-    paintWatercolorCloud(ctx, w * 0.42, h * 0.36, 1.55, seed + 20, tone);
-    if (condition === 'overcast' || condition === 'cloudy' || condition === 'thunderstorms') {
-      paintWatercolorCloud(ctx, w * 0.63, h * 0.41, 1.35, seed + 24, tone);
-    }
-  }
-
-  // Botanical sage hillside & fine pencil tree
-  paintBotanicalHillside(ctx, w, h, condition, seed + 40);
-
-  // Subtle distant hand-drawn birds on clear/partly cloudy/windy days
-  if (
-    isDay &&
-    (condition === 'clear' ||
-      condition === 'mainlyClear' ||
-      condition === 'partlyCloudy' ||
-      condition === 'windy')
-  ) {
-    const birdPts = [
-      { x: w * 0.25, y: h * 0.28 },
-      { x: w * 0.3, y: h * 0.24 },
-      { x: w * 0.35, y: h * 0.31 },
-    ];
-    birdPts.forEach((b, idx) => {
-      drawPencilPath(
-        ctx,
-        [
-          { x: b.x - 4, y: b.y + 1.2 },
-          { x: b.x, y: b.y - 1.5 },
-          { x: b.x + 4, y: b.y + 1.2 },
-        ],
-        seed + 70 + idx,
-        { color: P.inkWalnut, width: 0.9, alpha: 0.55, wobble: 0.2 }
-      );
+  if (variant === 'hero') {
+    // COMPACT CONDITION VIGNETTE BESIDE TEMPERATURE:
+    // Emblem (sun / moon / stars / cloud / precip) + ONE dark tree silhouette, NOT a copy of wide banner!
+    paintOrganicBlob(ctx, w * 0.5, h * 0.46, w * 0.36, h * 0.32, seed + 1, {
+      fill: scene.isDay ? pal.skyMid : pal.skyTop,
+      bleedColor: pal.skyHorizon,
+      edgeColor: pal.cloudRim,
+      glazes: 3,
+      baseAlpha: scene.isDay ? 0.28 : 0.46,
+      edgeAlpha: 0.16,
+      edgeWidth: 1.0,
+      innerLift: false,
     });
-  }
-}
 
-// Paint panoramic top sky horizon Canvas stage (replaces all static JPGs)
-export function paintHorizonPanoramaBase(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  condition: WatercolorCondition,
-  isDay: boolean
-): void {
-  const seed = hashString(`horizon:${condition}:${isDay}`);
+    // Subtle warm horizon hint at bottom of vignette sky
+    paintOrganicBlob(ctx, w * 0.5, h * 0.66, w * 0.3, h * 0.14, seed + 2, {
+      fill: pal.horizonWarm,
+      glazes: 2,
+      baseAlpha: scene.isDay ? 0.2 : 0.22,
+      innerLift: false,
+    });
 
-  const primary =
-    condition === 'thunderstorms' || condition === 'heavyRain'
-      ? P.slateMid
-      : condition === 'fog' || condition === 'overcast'
-        ? P.slateLight
-        : condition === 'sunset'
-          ? P.terracottaLight
-          : isDay
-            ? P.skyLight
-            : P.slateDeep;
-
-  const secondary =
-    condition === 'clear' || condition === 'mainlyClear' || condition === 'sunrise'
-      ? P.butterLight
-      : condition === 'sunset'
-        ? P.butterMid
-        : P.skyLight;
-
-  const meadow =
-    condition === 'snow' || condition === 'snowShowers'
-      ? P.skyLight
-      : condition === 'thunderstorms'
-        ? P.earthLight
-        : P.sageLight;
-
-  // Wide overlapping sky washes bleeding organically into paper
-  paintOrganicBlob(ctx, w * 0.32, h * 0.42, w * 0.28, h * 0.3, seed + 1, {
-    fill: primary,
-    bleedColor: secondary,
-    edgeColor: isDay ? P.skyMid : P.slateMid,
-    glazes: 5,
-    baseAlpha: isDay ? 0.2 : 0.16,
-    edgeAlpha: 0.14,
-    edgeWidth: 1.4,
-    roughness: 0.28,
-  });
-
-  paintOrganicBlob(ctx, w * 0.66, h * 0.38, w * 0.27, h * 0.27, seed + 2, {
-    fill: secondary,
-    bleedColor: condition === 'sunset' ? P.terracottaLight : P.skyLight,
-    glazes: 4,
-    baseAlpha: 0.22,
-    roughness: 0.3,
-  });
-
-  // Soft distant horizon ridge wash
-  paintWatercolorWash(
-    ctx,
-    [
-      { x: w * 0.05, y: h * 0.82 },
-      { x: w * 0.26, y: h * 0.68 },
-      { x: w * 0.54, y: h * 0.74 },
-      { x: w * 0.8, y: h * 0.67 },
-      { x: w * 0.95, y: h * 0.78 },
-      { x: w * 0.91, y: h * 0.92 },
-      { x: w * 0.09, y: h * 0.92 },
-    ],
-    seed + 3,
-    {
-      fill: meadow,
-      bleedColor: condition === 'snow' ? P.slateLight : P.sageMid,
-      edgeColor: condition === 'snow' ? P.slateMid : P.sageDeep,
-      glazes: 4,
-      baseAlpha: 0.22,
-      edgeAlpha: 0.15,
-      edgeWidth: 1.3,
-      roughness: 0.2,
+    // Sun / Moon emblem (new moon illumination < 3% suppresses moon disc -> stars only!)
+    if (scene.cloud < 0.85 && scene.precipType === 'none' && condition !== 'fog') {
+      const emblemX = w * 0.42;
+      const emblemY = h * 0.38;
+      if (showMoonInHero) {
+        const moonCanvas = paintIsolatedMoonSprite(
+          15,
+          scene.moonPhase,
+          pal,
+          seed + 10,
+          false,
+          true
+        );
+        if (moonCanvas) {
+          ctx.drawImage(
+            moonCanvas,
+            emblemX - moonCanvas.width / 2,
+            emblemY - moonCanvas.height / 2
+          );
+        }
+      } else if (scene.isDay) {
+        paintStackedGlowWashes(ctx, emblemX, emblemY, 15, pal.sunHalo, pal.cloudRim, seed + 10, 0.15);
+        paintOrganicBlob(ctx, emblemX, emblemY, 11, 11, seed + 14, {
+          fill: pal.sunCore,
+          edgeColor: '#C9A449',
+          glazes: 2,
+          baseAlpha: 0.52,
+          edgeAlpha: 0.32,
+          innerLift: false,
+        });
+      }
     }
-  );
 
-  // Delicate graphite horizon pencil line
-  drawPencilPath(
-    ctx,
-    [
-      { x: w * 0.07, y: h * 0.81 },
-      { x: w * 0.27, y: h * 0.69 },
-      { x: w * 0.54, y: h * 0.75 },
-      { x: w * 0.81, y: h * 0.68 },
-      { x: w * 0.94, y: h * 0.78 },
-    ],
-    seed + 4,
-    { color: P.inkPencil, width: 0.95, alpha: 0.42 }
-  );
+    // Night dropped-splash stars in vignette (always visible when clear/partly cloudy at night, especially new moon!)
+    if (!scene.isDay && scene.cloud < 0.85) {
+      const starPositions = [
+        { x: w * 0.25, y: h * 0.26, r: 1.4 },
+        { x: w * 0.62, y: h * 0.24, r: 1.1 },
+        { x: w * 0.36, y: h * 0.21, r: 0.9 },
+        { x: w * 0.72, y: h * 0.37, r: 1.2 },
+      ];
+      starPositions.forEach((st, idx) => {
+        paintSplashStar(ctx, st.x, st.y, st.r, pal.moonCream, 0.88, seed + 50 + idx);
+      });
+    }
 
-  // Small distant pencil grove on right horizon
-  const groveX = w * 0.82;
-  const groveY = h * 0.69;
-  for (let i = 0; i < 3; i++) {
-    const tx = groveX + (i - 1) * 18;
-    const th = 16 + (i % 2) * 8;
-    drawPencilPath(
+    // Condition emblem cloud if cloudy/rain/storm
+    if (scene.cloud >= 0.1 && condition !== 'fog') {
+      const tone: CloudWashTone =
+        scene.precipType === 'storm' || condition === 'heavyRain'
+          ? 'storm'
+          : !scene.isDay
+            ? 'night'
+            : scene.cloud >= 0.7
+              ? 'mid'
+              : 'light';
+      paintWatercolorCloud(ctx, w * 0.48, h * 0.43, 1.35, seed + 25, tone, pal, {
+        drawPencil: false,
+      });
+    }
+
+    // Small tucked hillside tuft & SINGLE simple dark tree silhouette on the right
+    paintWatercolorWash(
       ctx,
       [
-        { x: tx, y: groveY + 6 },
-        { x: tx, y: groveY - th },
+        { x: w * 0.18, y: h * 0.83 },
+        { x: w * 0.54, y: h * 0.74 },
+        { x: w * 0.84, y: h * 0.78 },
+        { x: w * 0.8, y: h * 0.89 },
+        { x: w * 0.24, y: h * 0.89 },
       ],
-      seed + 10 + i,
-      { color: P.inkWalnut, width: 1.0, alpha: 0.48 }
+      seed + 35,
+      {
+        fill: pal.nearHill,
+        edgeColor: pal.trees,
+        glazes: 3,
+        baseAlpha: scene.isDay ? 0.38 : 0.62,
+        edgeAlpha: 0.3,
+        edgeWidth: 1.0,
+        roughness: 0.2,
+        innerLift: false,
+      }
     );
-    paintOrganicBlob(ctx, tx, groveY - th - 2, 11, 8, seed + 20 + i, {
-      fill: condition === 'snow' ? P.slateLight : P.sageMid,
-      glazes: 3,
-      baseAlpha: 0.2,
+    drawBrokenPencilPath(
+      ctx,
+      [
+        { x: w * 0.2, y: h * 0.82 },
+        { x: w * 0.55, y: h * 0.735 },
+        { x: w * 0.82, y: h * 0.78 },
+      ],
+      seed + 36,
+      { color: pal.pencilInk, width: 0.85, alpha: 0.45 }
+    );
+    paintSimpleTreeSilhouette(ctx, w * 0.72, h * 0.77, 22, 10, 8, pal, seed + 40, 0, true);
+
+    applyRaggedDeckleEdge(ctx, w, h, seed + 90, 0.08, 0.09);
+    return;
+  }
+
+  // WIDE PANORAMIC LANDSCAPE BANNER (`horizon`):
+  // 1. Sky Wash Gradient made of 3–4 overlapping horizontal washes (skyTop -> skyMid -> skyHorizon + warm horizon)
+  const skyBands = [
+    { cx: w * 0.5, cy: h * 0.24, rx: w * 0.47, ry: h * 0.21, fill: pal.skyTop, edge: pal.cloudRim, alpha: scene.isDay ? 0.38 : 0.72 },
+    { cx: w * 0.46, cy: h * 0.39, rx: w * 0.48, ry: h * 0.22, fill: pal.skyMid, edge: pal.skyTop, alpha: scene.isDay ? 0.32 : 0.62 },
+    { cx: w * 0.53, cy: h * 0.55, rx: w * 0.47, ry: h * 0.2, fill: pal.skyHorizon, edge: pal.skyMid, alpha: scene.isDay ? 0.3 : 0.56 },
+    { cx: w * 0.52, cy: h * 0.63, rx: w * 0.44, ry: h * 0.14, fill: pal.horizonWarm, edge: undefined, alpha: scene.isDay ? 0.22 : 0.34 },
+  ];
+  skyBands.forEach((b, idx) => {
+    paintOrganicBlob(ctx, b.cx, b.cy, b.rx, b.ry, seed + idx * 7 + 1, {
+      fill: b.fill,
+      edgeColor: b.edge,
+      glazes: 2,
+      baseAlpha: b.alpha,
+      edgeAlpha: 0.12,
+      edgeWidth: 1.1,
+      roughness: 0.22,
+      subdivisions: 2,
+      innerLift: false,
+      splashes: idx === 1 ? 3 : 0,
+    });
+  });
+
+  // 2. Moon / Sun / Static Night Splash Stars
+  if (!scene.isDay && scene.cloud < 0.88 && condition !== 'fog') {
+    const baseStars = [
+      { x: w * 0.14, y: h * 0.24, r: 1.3 },
+      { x: w * 0.26, y: h * 0.17, r: 1.0 },
+      { x: w * 0.42, y: h * 0.28, r: 1.1 },
+      { x: w * 0.56, y: h * 0.19, r: 1.4 },
+      { x: w * 0.85, y: h * 0.22, r: 1.2 },
+      { x: w * 0.9, y: h * 0.34, r: 1.0 },
+    ];
+    baseStars.forEach((st, idx) => {
+      paintSplashStar(ctx, st.x, st.y, st.r, pal.moonCream, 0.72, seed + 120 + idx);
     });
   }
+
+  if (scene.cloud < 0.82 && scene.precipType === 'none' && condition !== 'fog') {
+    const sunNorm = Math.max(0, Math.min(1, scene.sunElevation));
+    const orbX = w * 0.68;
+    const orbY =
+      condition === 'sunrise' || condition === 'sunset'
+        ? h * 0.56
+        : scene.isDay
+          ? h * (0.44 - sunNorm * 0.18)
+          : h * 0.3;
+
+    if (showMoonInHero) {
+      const moonCanvas = paintIsolatedMoonSprite(
+        20,
+        scene.moonPhase,
+        pal,
+        seed + 25,
+        false,
+        true
+      );
+      if (moonCanvas) {
+        ctx.drawImage(moonCanvas, orbX - moonCanvas.width / 2, orbY - moonCanvas.height / 2);
+      }
+    } else if (scene.isDay) {
+      paintStackedGlowWashes(ctx, orbX, orbY, 22, pal.sunHalo, pal.horizonWarm, seed + 25, 0.16);
+      paintOrganicBlob(ctx, orbX, orbY, 16, 16, seed + 29, {
+        fill: pal.sunCore,
+        edgeColor: '#C9A449',
+        glazes: 3,
+        baseAlpha: 0.46,
+        edgeAlpha: 0.28,
+        innerLift: false,
+      });
+    }
+  }
+
+  // 3. One distant pale hill (pal.farHill, #3C4A66 at night)
+  const farHillPoly: Point2D[] = [
+    { x: w * 0.04, y: h * 0.82 },
+    { x: w * 0.22, y: h * 0.61 },
+    { x: w * 0.48, y: h * 0.68 },
+    { x: w * 0.72, y: h * 0.58 },
+    { x: w * 0.94, y: h * 0.71 },
+    { x: w * 0.93, y: h * 0.9 },
+    { x: w * 0.06, y: h * 0.9 },
+  ];
+  paintWatercolorWash(ctx, farHillPoly, seed + 40, {
+    fill: pal.farHill,
+    bleedColor: pal.skyHorizon,
+    edgeColor: pal.cloudRim,
+    glazes: 3,
+    baseAlpha: scene.isDay ? 0.36 : 0.78,
+    edgeAlpha: 0.28,
+    edgeWidth: 1.1,
+    roughness: 0.2,
+    innerLift: true,
+    splashes: 2,
+  });
+  drawBrokenPencilPath(
+    ctx,
+    [
+      { x: w * 0.07, y: h * 0.79 },
+      { x: w * 0.23, y: h * 0.605 },
+      { x: w * 0.49, y: h * 0.685 },
+      { x: w * 0.725, y: h * 0.58 },
+      { x: w * 0.92, y: h * 0.70 },
+    ],
+    seed + 42,
+    { color: pal.pencilInk, width: 0.85, alpha: 0.36 }
+  );
+
+  // 4. One nearer richer hill (pal.nearHill, #2F4452 at night)
+  const nearHillPoly: Point2D[] = [
+    { x: w * 0.05, y: h * 0.87 },
+    { x: w * 0.29, y: h * 0.73 },
+    { x: w * 0.56, y: h * 0.78 },
+    { x: w * 0.83, y: h * 0.67 },
+    { x: w * 0.96, y: h * 0.8 },
+    { x: w * 0.93, y: h * 0.94 },
+    { x: w * 0.08, y: h * 0.94 },
+  ];
+  paintWatercolorWash(ctx, nearHillPoly, seed + 50, {
+    fill: pal.nearHill,
+    bleedColor: pal.farHill,
+    edgeColor: pal.trees,
+    glazes: 4,
+    baseAlpha: scene.isDay ? 0.42 : 0.86,
+    edgeAlpha: 0.34,
+    edgeWidth: 1.25,
+    roughness: 0.18,
+    innerLift: false,
+    splashes: 3,
+  });
+  drawBrokenPencilPath(
+    ctx,
+    [
+      { x: w * 0.07, y: h * 0.86 },
+      { x: w * 0.29, y: h * 0.722 },
+      { x: w * 0.56, y: h * 0.782 },
+      { x: w * 0.83, y: h * 0.665 },
+      { x: w * 0.94, y: h * 0.79 },
+    ],
+    seed + 52,
+    { color: pal.pencilInk, width: 1.0, alpha: 0.52 }
+  );
+
+  // 5. 3 Dark simple tree silhouettes with thin trunks (pal.trees, #26363A at night)
+  const horizonTrees = [
+    { x: w * 0.78, y: h * 0.7, h: 24, rx: 10, ry: 7.5 },
+    { x: w * 0.825, y: h * 0.685, h: 31, rx: 12.5, ry: 9.5 },
+    { x: w * 0.868, y: h * 0.715, h: 20, rx: 8.5, ry: 7 },
+  ];
+  horizonTrees.forEach((tr, idx) => {
+    paintSimpleTreeSilhouette(ctx, tr.x, tr.y, tr.h, tr.rx, tr.ry, pal, seed + 60 + idx * 11, 0, true);
+  });
+
+  // 6. Ragged deckle edge mask fading organically into page background
+  applyRaggedDeckleEdge(ctx, w, h, seed + 95, 0.04, 0.065);
 }
 
-type CloudWashTone = 'light' | 'mid' | 'storm' | 'night';
-
-// Pre-paint an elongated, multi-lobed organic watercolor cloud wash sprite for smooth 60fps drift
 function paintCloudWashSprite(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
   variantIndex: number,
-  tone: CloudWashTone
+  tone: CloudWashTone,
+  pal: ResolvedScenePalette
 ): void {
-  const seed = hashString(`cloud-wash-sprite:${tone}:${variantIndex}`);
-  const fill =
-    tone === 'storm'
-      ? P.slateMid
-      : tone === 'night'
-        ? P.skyDeep
-        : tone === 'mid'
-          ? P.slateLight
-          : P.skyLight;
-  const bleed =
-    tone === 'storm'
-      ? P.terracottaLight
-      : tone === 'night'
-        ? P.slateMid
-        : tone === 'mid'
-          ? P.skyMid
-          : P.butterLight;
-  const edge =
-    tone === 'storm'
-      ? P.slateDeep
-      : tone === 'night'
-        ? P.slateDeep
-        : tone === 'mid'
-          ? P.slateMid
-          : P.skyMid;
+  const seed = hashString(`cloud-wash-sprite:${tone}:${pal.cloudFill}:${variantIndex}`);
+  const fill = tone === 'storm' ? pal.cloudRim : pal.cloudFill;
+  const edge = tone === 'storm' ? pal.trees : pal.cloudRim;
 
   const lobes: Array<{ cx: number; cy: number; rx: number; ry: number; bleed?: boolean }> =
     variantIndex % 3 === 0
       ? [
-          { cx: w * 0.28, cy: h * 0.56, rx: w * 0.18, ry: h * 0.24 },
-          { cx: w * 0.48, cy: h * 0.44, rx: w * 0.24, ry: h * 0.31, bleed: true },
-          { cx: w * 0.67, cy: h * 0.52, rx: w * 0.2, ry: h * 0.25 },
-          { cx: w * 0.81, cy: h * 0.6, rx: w * 0.12, ry: h * 0.17 },
+          { cx: w * 0.3, cy: h * 0.56, rx: w * 0.16, ry: h * 0.22 },
+          { cx: w * 0.48, cy: h * 0.45, rx: w * 0.22, ry: h * 0.28, bleed: true },
+          { cx: w * 0.66, cy: h * 0.53, rx: w * 0.18, ry: h * 0.22 },
+          { cx: w * 0.79, cy: h * 0.6, rx: w * 0.11, ry: h * 0.15 },
         ]
       : variantIndex % 3 === 1
         ? [
-            { cx: w * 0.2, cy: h * 0.58, rx: w * 0.14, ry: h * 0.18 },
-            { cx: w * 0.4, cy: h * 0.48, rx: w * 0.23, ry: h * 0.28, bleed: true },
-            { cx: w * 0.61, cy: h * 0.45, rx: w * 0.21, ry: h * 0.27 },
-            { cx: w * 0.78, cy: h * 0.57, rx: w * 0.15, ry: h * 0.2 },
+            { cx: w * 0.22, cy: h * 0.58, rx: w * 0.13, ry: h * 0.17 },
+            { cx: w * 0.41, cy: h * 0.48, rx: w * 0.21, ry: h * 0.25, bleed: true },
+            { cx: w * 0.61, cy: h * 0.46, rx: w * 0.19, ry: h * 0.25 },
+            { cx: w * 0.77, cy: h * 0.57, rx: w * 0.13, ry: h * 0.18 },
           ]
         : [
-            { cx: w * 0.24, cy: h * 0.54, rx: w * 0.17, ry: h * 0.22 },
-            { cx: w * 0.45, cy: h * 0.5, rx: w * 0.24, ry: h * 0.26, bleed: true },
-            { cx: w * 0.64, cy: h * 0.46, rx: w * 0.2, ry: h * 0.28 },
-            { cx: w * 0.79, cy: h * 0.58, rx: w * 0.13, ry: h * 0.18 },
+            { cx: w * 0.25, cy: h * 0.55, rx: w * 0.15, ry: h * 0.2 },
+            { cx: w * 0.46, cy: h * 0.5, rx: w * 0.22, ry: h * 0.24, bleed: true },
+            { cx: w * 0.64, cy: h * 0.47, rx: w * 0.18, ry: h * 0.25 },
+            { cx: w * 0.78, cy: h * 0.58, rx: w * 0.12, ry: h * 0.16 },
           ];
 
   lobes.forEach((lobe, idx) => {
     paintOrganicBlob(ctx, lobe.cx, lobe.cy, lobe.rx, lobe.ry, seed + idx * 13, {
       fill,
-      bleedColor: lobe.bleed ? bleed : undefined,
+      bleedColor: lobe.bleed ? pal.skyMid : undefined,
       edgeColor: edge,
-      glazes: 4,
-      baseAlpha: tone === 'storm' ? 0.2 : 0.18,
-      edgeAlpha: tone === 'storm' ? 0.18 : 0.12,
+      glazes: 3,
+      baseAlpha: tone === 'night' ? 0.42 : 0.28,
+      edgeAlpha: tone === 'night' ? 0.34 : 0.2,
       edgeWidth: 1.0,
-      roughness: 0.34,
-      subdivisions: 3,
+      roughness: 0.32,
+      subdivisions: 2,
+      innerLift: false,
     });
   });
+
+  // Unpainted crown highlight reserve
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-out';
+  const rng = createSeededRng(seed + 77);
+  const crown = subdividePolygon(
+    makeEllipsePolygon(w * 0.48, h * 0.38, w * 0.19, h * 0.11, 8, rng, 0.2),
+    2,
+    0.2,
+    rng
+  );
+  traceClosedPath(ctx, crown);
+  ctx.globalAlpha = 0.25;
+  ctx.fillStyle = '#000000';
+  ctx.fill();
+  ctx.restore();
 }
 
-// Seamless elapsed-time environmental animation overlay (zero visible jump)
-export function paintAnimatedAtmosphereOverlay(
+function paintSunGlowSprite(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
   condition: WatercolorCondition,
-  isDay: boolean,
-  elapsedSec: number,
-  variant: 'hero' | 'horizon',
-  windSpeed = 0
+  scene: SceneState
 ): void {
+  const pal = resolveScenePalette(scene.sunElevation, scene.isDay, condition);
+  const haloColor = scene.isDay ? pal.sunHalo : pal.moonHalo;
+  const rimColor = scene.isDay ? pal.horizonWarm : pal.cloudRim;
+  paintStackedGlowWashes(
+    ctx,
+    w / 2,
+    h / 2,
+    w * 0.26,
+    haloColor,
+    rimColor,
+    hashString(`glow:${condition}:${scene.isDay}`),
+    scene.isDay ? 0.16 : 0.14
+  );
+}
+
+function paintPrecipTile(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  scene: SceneState,
+  variant: 'hero' | 'horizon'
+): void {
+  const pal = resolveScenePalette(scene.sunElevation, scene.isDay, mapSceneToCondition(scene));
+  const rng = createSeededRng(hashString(`precip:${scene.precipType}:${variant}:${scene.isDay}`));
+
+  if (scene.precipType === 'snow') {
+    const count = variant === 'horizon' ? 22 : 12;
+    for (let i = 0; i < count; i++) {
+      const fx = w * (0.14 + rng() * 0.72);
+      const fy = 6 + rng() * Math.max(8, h - 18);
+      const fr = i % 3 === 0 ? 2.3 : 1.6;
+      paintSplashStar(ctx, fx, fy, fr, pal.moonCream, 0.85, 800 + i);
+    }
+    return;
+  }
+
+  const count =
+    variant === 'horizon'
+      ? scene.precipIntensity >= 0.6 ? 26 : 14
+      : scene.precipIntensity >= 0.6 ? 14 : 8;
+  const len = scene.precipIntensity <= 0.3 ? 7 : 13;
+  for (let i = 0; i < count; i++) {
+    const x = w * (0.14 + rng() * 0.72);
+    const y = 4 + rng() * Math.max(8, h - len - 8);
+    paintRainDrop(ctx, x, y, len, pal.rain, scene.precipIntensity <= 0.3 ? 0.9 : 1.15, 0.45 + rng() * 0.28);
+  }
+}
+
+function paintTwinkleStarGroup(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  groupIdx: number,
+  pal: ResolvedScenePalette,
+  variant: 'hero' | 'horizon'
+): void {
+  const rng = createSeededRng(hashString(`twinkle:${variant}:${groupIdx}`));
+  const count = variant === 'horizon' ? 6 : 2;
+  for (let i = 0; i < count; i++) {
+    const sx = w * (0.12 + rng() * 0.76);
+    const sy = h * (0.14 + rng() * 0.36);
+    const sr = 0.9 + rng() * 0.8;
+    paintSplashStar(ctx, sx, sy, sr, pal.moonCream, 0.92, 9100 + groupIdx * 31 + i);
+  }
+}
+
+const sceneBundleCache = new Map<string, SceneSpriteBundle>();
+
+export function getOrCreateSceneLayerBundle(
+  scene: SceneState,
+  width: number,
+  height: number,
+  dpr: number,
+  variant: 'hero' | 'horizon'
+): SceneSpriteBundle | null {
+  if (typeof document === 'undefined') return null;
+  const safeDpr = Math.min(dpr || 1, 2);
+  const key = quantizeSceneCacheKey(scene, `${variant}:${width}x${height}:dpr${safeDpr}`);
+  const existing = sceneBundleCache.get(key);
+  if (existing) return existing;
+
+  const condition = mapSceneToCondition(scene);
+  const pal = resolveScenePalette(scene.sunElevation, scene.isDay, condition);
+
+  const staticBase = makeOffscreenCanvas(
+    width,
+    height,
+    safeDpr,
+    (c, w, h) => paintStaticSceneBase(c, w, h, scene, variant),
+    false,
+    `staticBase:${variant}`
+  );
+  if (!staticBase) return null;
+
+  // Vignette subtle 6-frame sway for single tree silhouette
+  const treeSwaySheet =
+    variant === 'hero'
+      ? makeOffscreenCanvas(
+          width * SWAY_FRAMES,
+          height,
+          safeDpr,
+          (c) => {
+            const seed = hashString(`vignette-tree:${condition}:${scene.paperTone}`);
+            const windAmp = 0.9 + Math.min(scene.wind, 50) / 18;
+            for (let f = 0; f < SWAY_FRAMES; f++) {
+              const lean = Math.sin((f / SWAY_FRAMES) * Math.PI * 2) * windAmp;
+              c.save();
+              c.translate(f * width, 0);
+              paintSimpleTreeSilhouette(c, width * 0.72, height * 0.77, 22, 10, 8, pal, seed + 40, lean, false);
+              c.restore();
+            }
+          },
+          true,
+          'treeSwaySheet'
+        )
+      : null;
+
+  const showMoonGlow = !scene.isDay && scene.moonIlluminationPct >= 3;
+  const showSunGlow = scene.isDay;
+  const showGlow =
+    (showSunGlow || showMoonGlow) &&
+    scene.cloud < 0.82 &&
+    scene.precipType === 'none' &&
+    condition !== 'fog';
+  const glowDiam = variant === 'horizon' ? 160 : 84;
+  const sunGlowSprite = showGlow
+    ? makeOffscreenCanvas(
+        glowDiam,
+        glowDiam,
+        safeDpr,
+        (c, gw, gh) => paintSunGlowSprite(c, gw, gh, condition, scene),
+        true,
+        'sunGlowSprite'
+      )
+    : null;
+
+  // Twinkling splash-stars at night (pre-painted into 2 groups, modulated purely by alpha!)
+  const starSprites: HTMLCanvasElement[] = [];
+  if (!scene.isDay && scene.cloud < 0.88 && condition !== 'fog') {
+    for (let g = 0; g < 2; g++) {
+      const sCanvas = makeOffscreenCanvas(
+        width,
+        height,
+        safeDpr,
+        (c, sw, sh) => paintTwinkleStarGroup(c, sw, sh, g, pal, variant),
+        true,
+        `starSprite:${g}`
+      );
+      if (sCanvas) starSprites.push(sCanvas);
+    }
+  }
+
+  // Drifting cloud wash sprites ONLY when cloud >= 10% (or precip/cloudy)
+  const cloudSprites: HTMLCanvasElement[] = [];
+  const cloudBands: SceneCloudBand[] = [];
+  if (scene.cloud >= 0.1 && condition !== 'fog') {
+    const cloudTone: CloudWashTone =
+      scene.precipType === 'storm' || condition === 'heavyRain'
+        ? 'storm'
+        : !scene.isDay
+          ? 'night'
+          : scene.cloud > 0.65
+            ? 'mid'
+            : 'light';
+    const rawBands: SceneCloudBand[] =
+      variant === 'horizon'
+        ? scene.cloud < 0.35
+          ? [
+              { yFrac: 0.25, w: 210, h: 68, cyclesPerLoop: 1, phaseOffset: 0.12, alphaScale: 0.64 },
+              { yFrac: 0.37, w: 250, h: 74, cyclesPerLoop: 1, phaseOffset: 0.56, alphaScale: 0.56 },
+            ]
+          : [
+              { yFrac: 0.18, w: 220, h: 68, cyclesPerLoop: 1, phaseOffset: 0.08, alphaScale: 0.66 },
+              { yFrac: 0.29, w: 280, h: 84, cyclesPerLoop: 1, phaseOffset: 0.39, alphaScale: 0.8 },
+              { yFrac: 0.4, w: 255, h: 78, cyclesPerLoop: 1, phaseOffset: 0.67, alphaScale: 0.7 },
+            ]
+        : [
+            { yFrac: 0.28, w: 88, h: 32, cyclesPerLoop: 1, phaseOffset: 0.15, alphaScale: 0.66 },
+            { yFrac: 0.41, w: 96, h: 36, cyclesPerLoop: 1, phaseOffset: 0.62, alphaScale: 0.6 },
+          ];
+
+    rawBands.forEach((band, idx) => {
+      cloudBands.push(band);
+      const sprite = makeOffscreenCanvas(
+        band.w,
+        band.h,
+        safeDpr,
+        (c, sw, sh) => paintCloudWashSprite(c, sw, sh, idx, cloudTone, pal),
+        true,
+        `cloudSprite:${idx}`
+      );
+      if (sprite) cloudSprites.push(sprite);
+    });
+  }
+
+  const mistW = Math.round(width * 0.66);
+  const mistH = variant === 'horizon' ? 38 : 22;
+  const mistSprite =
+    condition === 'fog' || condition === 'drizzle' || condition === 'lightRain'
+      ? makeOffscreenCanvas(
+          mistW,
+          mistH,
+          safeDpr,
+          (c, mw, mh) => {
+            paintOrganicBlob(c, mw / 2, mh / 2, mw * 0.42, mh * 0.34, 991, {
+              fill: pal.skyHorizon,
+              bleedColor: pal.farHill,
+              glazes: 2,
+              baseAlpha: 0.24,
+              innerLift: false,
+            });
+          },
+          true,
+          'mistSprite'
+        )
+      : null;
+
+  const precipTile =
+    scene.precipType !== 'none'
+      ? makeOffscreenCanvas(
+          width,
+          height,
+          safeDpr,
+          (c, pw, ph) => paintPrecipTile(c, pw, ph, scene, variant),
+          true,
+          'precipTile'
+        )
+      : null;
+
+  const lightningSprite =
+    scene.precipType === 'storm'
+      ? makeOffscreenCanvas(
+          150,
+          84,
+          safeDpr,
+          (c, lw, lh) => {
+            paintOrganicBlob(c, lw / 2, lh / 2, lw * 0.4, lh * 0.36, 712, {
+              fill: pal.lightning,
+              glazes: 2,
+              baseAlpha: 0.36,
+              innerLift: false,
+            });
+          },
+          true,
+          'lightningSprite'
+        )
+      : null;
+
+  const leafSprite =
+    variant === 'horizon' && scene.wind >= 22
+      ? makeOffscreenCanvas(
+          16,
+          12,
+          safeDpr,
+          (c) => {
+            paintOrganicBlob(c, 8, 6, 4.2, 2.0, 315, {
+              fill: pal.trees,
+              glazes: 2,
+              baseAlpha: 0.48,
+              innerLift: false,
+            });
+          },
+          true,
+          'leafSprite'
+        )
+      : null;
+
+  const bundle: SceneSpriteBundle = {
+    key,
+    dpr: safeDpr,
+    width,
+    height,
+    variant,
+    condition,
+    staticBase,
+    treeSwaySheet,
+    sunGlowSprite,
+    cloudSprites,
+    cloudBands,
+    starSprites,
+    mistSprite,
+    precipTile,
+    lightningSprite,
+    leafSprite,
+  };
+
+  if (sceneBundleCache.size > 48) {
+    const firstKey = sceneBundleCache.keys().next().value;
+    if (firstKey) sceneBundleCache.delete(firstKey);
+  }
+  sceneBundleCache.set(key, bundle);
+  return bundle;
+}
+
+// Pure periodic frame renderer: ONLY uses drawImage + matrix/alpha transforms (zero allocations, zero path ops, exact t mod T loop)
+export function renderAnimatedSceneFrame(
+  ctx: CanvasRenderingContext2D,
+  bundle: SceneSpriteBundle,
+  scene: SceneState,
+  elapsedSec: number
+): void {
+  const { width: w, height: h, dpr, variant, condition } = bundle;
   const isHorizon = variant === 'horizon';
+  const tMod = ((elapsedSec % LOOP_PERIOD_SEC) + LOOP_PERIOD_SEC) % LOOP_PERIOD_SEC;
+  const u = tMod / LOOP_PERIOD_SEC; // Normalized [0, 1) exact periodic phase
+  const twoPi = Math.PI * 2;
 
-  // 1. Soft ambient sun/moon light glow breathing gently
-  if (
-    condition === 'clear' ||
-    condition === 'mainlyClear' ||
-    condition === 'partlyCloudy' ||
-    condition === 'sunrise' ||
-    condition === 'sunset'
-  ) {
-    const pulse = 0.5 + 0.5 * Math.sin((elapsedSec / 6.5) * Math.PI * 2);
-    const gx = isHorizon ? w * 0.64 : condition === 'partlyCloudy' ? w * 0.34 : w * 0.56;
-    const gy = isHorizon ? h * 0.36 : condition === 'sunrise' || condition === 'sunset' ? h * 0.62 : h * 0.33;
-    const radius = (isHorizon ? 85 : 36) + pulse * (isHorizon ? 14 : 6);
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, Math.round(w * dpr), Math.round(h * dpr));
 
-    const grad = ctx.createRadialGradient(gx, gy, 2, gx, gy, radius);
-    const glowHex = condition === 'sunset' ? P.terracottaLight : isDay ? P.butterLight : P.skyLight;
-    grad.addColorStop(0, glowHex);
-    grad.addColorStop(1, 'rgba(251, 248, 241, 0)');
+  // 1. Static painted landscape & ragged deckle mask
+  ctx.drawImage(bundle.staticBase, 0, 0);
+
+  ctx.scale(dpr, dpr);
+
+  // 2. Twinkling splash-stars at night (integer cycles over T = 24s)
+  if (bundle.starSprites && bundle.starSprites.length > 0) {
+    bundle.starSprites.forEach((starSprite, idx) => {
+      const twinkle = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin((u * 3 + idx * 0.42) * twoPi));
+      ctx.save();
+      ctx.globalAlpha = twinkle;
+      ctx.drawImage(starSprite, 0, 0, w, h);
+      ctx.restore();
+    });
+  }
+
+  // 3. Gentle stacked halo breathing (4 cycles per 24s = 6s breathe)
+  if (bundle.sunGlowSprite) {
+    const pulse = 0.5 + 0.5 * Math.sin(u * twoPi * 4);
+    const gx = isHorizon ? w * 0.68 : w * 0.42;
+    const sunNorm = Math.max(0, Math.min(1, scene.sunElevation));
+    const gy = isHorizon
+      ? condition === 'sunrise' || condition === 'sunset'
+        ? h * 0.56
+        : scene.isDay
+          ? h * (0.44 - sunNorm * 0.18)
+          : h * 0.3
+      : h * 0.38;
+    const baseSize = isHorizon ? 148 : 74;
+    const drawSize = baseSize + pulse * (isHorizon ? 14 : 8);
     ctx.save();
-    ctx.globalAlpha = 0.22 + pulse * 0.12;
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(gx, gy, radius, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.globalAlpha = 0.48 + pulse * 0.24;
+    ctx.drawImage(
+      bundle.sunGlowSprite,
+      gx - drawSize * 0.5,
+      gy - drawSize * 0.5,
+      drawSize,
+      drawSize
+    );
     ctx.restore();
   }
 
-  // 2. Soft multi-lobed watercolor cloud washes drifting across staggered horizon bands
-  if (
-    condition === 'mainlyClear' ||
-    condition === 'partlyCloudy' ||
-    condition === 'cloudy' ||
-    condition === 'overcast' ||
-    condition === 'windy' ||
-    condition === 'drizzle' ||
-    condition === 'lightRain' ||
-    condition === 'heavyRain' ||
-    condition === 'snow' ||
-    condition === 'snowShowers' ||
-    condition === 'thunderstorms'
-  ) {
-    const tone: CloudWashTone =
-      condition === 'thunderstorms' || condition === 'heavyRain'
-        ? 'storm'
-        : !isDay
-          ? 'night'
-          : condition === 'cloudy' ||
-              condition === 'overcast' ||
-              condition === 'drizzle' ||
-              condition === 'lightRain' ||
-              condition === 'snow' ||
-              condition === 'snowShowers'
-            ? 'mid'
-            : 'light';
-
-    const bands = isHorizon
-      ? condition === 'mainlyClear'
-        ? [
-            { yFrac: 0.22, w: 220, h: 72, basePeriod: 44, phaseOffset: 0.12, alphaScale: 0.58 },
-            { yFrac: 0.35, w: 260, h: 80, basePeriod: 52, phaseOffset: 0.56, alphaScale: 0.52 },
-          ]
-        : [
-            { yFrac: 0.17, w: 230, h: 72, basePeriod: 46, phaseOffset: 0.08, alphaScale: 0.62 },
-            { yFrac: 0.27, w: 300, h: 90, basePeriod: 38, phaseOffset: 0.39, alphaScale: 0.78 },
-            { yFrac: 0.38, w: 265, h: 82, basePeriod: 50, phaseOffset: 0.67, alphaScale: 0.68 },
-            { yFrac: 0.48, w: 330, h: 96, basePeriod: 42, phaseOffset: 0.85, alphaScale: 0.56 },
-          ]
-      : [
-          { yFrac: 0.23, w: 118, h: 40, basePeriod: 32, phaseOffset: 0.15, alphaScale: 0.62 },
-          { yFrac: 0.36, w: 136, h: 46, basePeriod: 39, phaseOffset: 0.62, alphaScale: 0.58 },
-        ];
-
-    const windBoost =
-      condition === 'windy'
-        ? 1.45
-        : condition === 'thunderstorms' || condition === 'heavyRain'
-          ? 1.25
-          : 1 + Math.min(Math.max(windSpeed, 0), 50) / 110;
-
+  // 4. Drifting multi-lobed cloud washes (pure drawImage transforms, seamless loop over T = 24s)
+  if (bundle.cloudSprites.length > 0) {
     const baseOpacity =
-      condition === 'overcast' || condition === 'thunderstorms' || condition === 'heavyRain'
+      scene.cloud > 0.75 || scene.precipType === 'storm'
         ? 0.82
-        : condition === 'cloudy' || condition === 'lightRain'
-          ? 0.74
-          : 0.66;
-
-    const spriteDpr =
-      typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-
-    bands.forEach((band, idx) => {
-      const sprite = getOrCreateCachedCanvas(
-        `cloud-wash:${tone}:${idx % 3}:${band.w}x${band.h}:${spriteDpr}`,
-        band.w,
-        band.h,
-        spriteDpr,
-        (c, sw, sh) => paintCloudWashSprite(c, sw, sh, idx, tone),
-        true
-      );
+        : scene.cloud > 0.45
+          ? 0.72
+          : 0.62;
+    bundle.cloudBands.forEach((band, idx) => {
+      const sprite = bundle.cloudSprites[idx];
       if (!sprite) return;
-
-      const period = band.basePeriod / windBoost;
-      const phase = ((elapsedSec / period + band.phaseOffset) % 1 + 1) % 1;
-      // Smooth sine bell envelope so cloud washes fade into paper with zero jump
+      const phase = (u * band.cyclesPerLoop + band.phaseOffset) % 1;
       const fade = Math.sin(phase * Math.PI);
-      const travelSpan = w + band.w * 0.4;
-      const drawX = -band.w * 0.2 + phase * travelSpan - band.w * 0.5;
-      const verticalBob = Math.sin(phase * Math.PI * 2 + idx) * (isHorizon ? 3.2 : 1.8);
+      const travelSpan = w + band.w * 0.35;
+      const drawX = -band.w * 0.18 + phase * travelSpan - band.w * 0.5;
+      const verticalBob = Math.sin(phase * twoPi + idx) * (isHorizon ? 2.6 : 1.4);
       const drawY = h * band.yFrac - band.h * 0.5 + verticalBob;
-
       ctx.save();
       ctx.globalAlpha = fade * baseOpacity * band.alphaScale;
       ctx.drawImage(sprite, drawX, drawY, band.w, band.h);
@@ -1268,180 +2058,124 @@ export function paintAnimatedAtmosphereOverlay(
     });
   }
 
-  // 3. Floating mist ribbons
-  if (condition === 'fog' || condition === 'lightRain' || condition === 'drizzle') {
-    const bands = isHorizon ? 3 : 2;
+  // 5. Vignette subtle ~6 fps single-tree breeze slice
+  if (bundle.treeSwaySheet) {
+    const swayCyclesPerLoop = scene.wind >= 24 ? 16 : 8;
+    const steppedFrame =
+      Math.floor(((u * swayCyclesPerLoop) % 1) * SWAY_FRAMES) % SWAY_FRAMES;
+    const sx = Math.round(steppedFrame * w * dpr);
+    const sw = Math.round(w * dpr);
+    const sh = Math.round(h * dpr);
+    ctx.drawImage(bundle.treeSwaySheet, sx, 0, sw, sh, 0, 0, w, h);
+  }
+
+  // 6. Floating mist ribbons
+  if (bundle.mistSprite) {
+    const mistW = Math.round(w * 0.66);
+    const mistH = isHorizon ? 38 : 22;
+    const bands = isHorizon ? 2 : 1;
     for (let i = 0; i < bands; i++) {
-      const drift = Math.sin(((elapsedSec + i * 4) / 11) * Math.PI * 2) * (isHorizon ? 26 : 12);
-      const y = h * (0.48 + i * 0.14);
+      const drift = Math.sin((u * 2 + i * 0.35) * twoPi) * (isHorizon ? 22 : 9);
+      const my = h * (0.48 + i * 0.14) - mistH * 0.5;
       ctx.save();
-      ctx.globalAlpha = 0.24 + 0.08 * Math.sin(((elapsedSec + i * 2) / 7) * Math.PI * 2);
-      ctx.fillStyle = i % 2 === 0 ? P.skyLight : P.sageLight;
-      ctx.beginPath();
-      ctx.ellipse(w * 0.5 + drift, y, w * 0.34, isHorizon ? 16 : 9, 0, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = 0.52 + 0.14 * Math.sin((u * 3 + i * 0.25) * twoPi);
+      ctx.drawImage(bundle.mistSprite, w * 0.5 - mistW * 0.5 + drift, my, mistW, mistH);
       ctx.restore();
     }
   }
 
-  // 4. Gentle falling rain & subtle thunder pulse
-  if (
-    condition === 'drizzle' ||
-    condition === 'lightRain' ||
-    condition === 'heavyRain' ||
-    condition === 'thunderstorms'
-  ) {
-    const count = isHorizon
-      ? condition === 'heavyRain' || condition === 'thunderstorms'
-        ? 26
-        : 14
-      : condition === 'heavyRain' || condition === 'thunderstorms'
-        ? 14
-        : 8;
-    const speed = condition === 'heavyRain' || condition === 'thunderstorms' ? 1.5 : 0.95;
-
+  // 7. Seamless tiling rain / snow sheet
+  if (bundle.precipTile) {
+    const cycles =
+      scene.precipType === 'snow'
+        ? 4
+        : scene.precipIntensity >= 0.6
+          ? 24
+          : 14;
+    const pOffset = ((u * cycles) % 1) * h;
     ctx.save();
-    ctx.strokeStyle = condition === 'heavyRain' || condition === 'thunderstorms' ? P.slateDeep : P.skyDeep;
-    ctx.lineCap = 'round';
-    ctx.lineWidth = condition === 'drizzle' ? 0.85 : 1.05;
-
-    for (let i = 0; i < count; i++) {
-      const period = 1.6 / speed + (i % 4) * 0.18;
-      const p = ((elapsedSec + i * 0.37) % period) / period;
-      const startX = w * (0.16 + ((i * 19) % 68) / 100);
-      const y = h * (0.32 + p * 0.56);
-      const x = startX - p * (isHorizon ? 26 : 14);
-      const len = condition === 'drizzle' ? 7 : 13;
-      const fade = Math.sin(p * Math.PI);
-
-      ctx.globalAlpha = fade * 0.42;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x - 3, y + len);
-      ctx.stroke();
-    }
-
-    if (condition === 'thunderstorms') {
-      // Subtle ambient warm lightning glow inside storm clouds every ~7s
-      const flashCycle = (elapsedSec % 7.2) / 7.2;
-      const flashAlpha = flashCycle > 0.92 ? Math.sin(((flashCycle - 0.92) / 0.08) * Math.PI) * 0.28 : 0;
-      if (flashAlpha > 0.01) {
-        ctx.globalAlpha = flashAlpha;
-        ctx.fillStyle = P.butterLight;
-        ctx.beginPath();
-        ctx.ellipse(w * 0.48, h * 0.38, w * 0.22, h * 0.14, 0, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
+    ctx.globalAlpha = scene.precipType === 'snow' ? 0.85 : 0.72;
+    ctx.drawImage(bundle.precipTile, 0, pOffset, w, h);
+    ctx.drawImage(bundle.precipTile, 0, pOffset - h, w, h);
     ctx.restore();
   }
 
-  // 5. Delicate snow movement
-  if (condition === 'snow' || condition === 'snowShowers') {
-    const count = isHorizon ? 24 : 14;
-    ctx.save();
-    for (let i = 0; i < count; i++) {
-      const period = 4.5 + (i % 5) * 0.7;
-      const p = ((elapsedSec + i * 0.63) % period) / period;
-      const baseX = w * (0.12 + ((i * 23) % 76) / 100);
-      const sway = Math.sin(p * Math.PI * 2 + i) * (isHorizon ? 14 : 7);
-      const x = baseX + sway;
-      const y = h * (0.22 + p * 0.64);
-      const fade = Math.sin(p * Math.PI);
-
-      ctx.globalAlpha = fade * 0.72;
-      ctx.fillStyle = P.paperIvory;
-      ctx.strokeStyle = P.slateMid;
-      ctx.lineWidth = 0.75;
-      ctx.beginPath();
-      ctx.arc(x, y, i % 3 === 0 ? 2.4 : 1.7, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  // 6. Slowly moving leaves on hero botanical vignette & windy skies
-  if (!isHorizon || condition === 'windy') {
-    const leafCount = condition === 'windy' ? 4 : 2;
-    const speedFactor = condition === 'windy' ? 1.8 : 0.75;
-    ctx.save();
-    for (let i = 0; i < leafCount; i++) {
-      const period = (5.8 + i * 1.4) / speedFactor;
-      const p = ((elapsedSec + i * 1.9) % period) / period;
-      const startX = isHorizon ? w * 0.78 : w * 0.74;
-      const startY = isHorizon ? h * 0.56 : h * 0.55;
-      const dx = -p * (isHorizon ? 140 : 64);
-      const dy = Math.sin(p * Math.PI * 2 + i) * 9 + p * 22;
-      const rot = Math.sin(p * Math.PI * 2) * 0.6 + p * 1.4;
-      const fade = Math.sin(p * Math.PI);
-
+  // 8. Storm flash pulse
+  if (bundle.lightningSprite) {
+    const flashPhase = (u * 4) % 1;
+    if (flashPhase > 0.9) {
+      const flashAlpha = Math.sin(((flashPhase - 0.9) / 0.1) * Math.PI) * 0.65;
       ctx.save();
-      ctx.translate(startX + dx, startY + dy);
-      ctx.rotate(rot);
-      ctx.globalAlpha = fade * 0.62;
-      ctx.fillStyle = i % 2 === 0 ? P.sageMid : P.terracottaMid;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, 4.2, 1.9, 0, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = flashAlpha;
+      ctx.drawImage(bundle.lightningSprite, w * 0.48 - 75, h * 0.36 - 42, 150, 84);
       ctx.restore();
     }
+  }
+
+  // 9. Stepped leaf drift in breezy wide scenes
+  if (bundle.leafSprite) {
+    const stepTick = Math.floor(tMod * STEP_FPS) / (LOOP_PERIOD_SEC * STEP_FPS);
+    const leafCycles = scene.wind >= 24 ? 6 : 3;
+    const p = (stepTick * leafCycles) % 1;
+    const startX = w * 0.8;
+    const startY = h * 0.56;
+    const dx = -p * 120;
+    const dy = Math.sin(p * twoPi) * 7 + p * 18;
+    const rot = Math.sin(p * twoPi) * 0.55 + p * 1.2;
+    const fade = Math.sin(p * Math.PI);
+
+    ctx.save();
+    ctx.translate(startX + dx, startY + dy);
+    ctx.rotate(rot);
+    ctx.globalAlpha = fade * 0.72;
+    ctx.drawImage(bundle.leafSprite, -8, -6, 16, 12);
     ctx.restore();
   }
+
+  ctx.restore();
 }
 
-// Paint an accurate lunar phase orb in transparent watercolor + delicate graphite pencil
+// Accurate lunar phase orb rendered with transparent watercolor + destination-out highlights
 export function paintLunarPhaseOrb(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  phaseFraction: number
+  phaseFraction: number,
+  paperTone: TimeOfDayTone = 'day'
 ): void {
   const cx = w / 2;
   const cy = h / 2;
-  const r = Math.min(w, h) * 0.31;
+  const r = Math.min(w, h) * 0.3;
   const quantized = Math.round(phaseFraction * 32);
-  const seed = hashString(`lunar-orb:${quantized}`);
-  const rng = createSeededRng(seed);
+  const seed = hashString(`lunar-orb:${quantized}:${paperTone}`);
+  const isNight = paperTone === 'night';
+  const pal = resolveScenePalette(isNight ? -0.45 : 0.4, !isNight, 'clear');
 
-  // Soft twilight sky-slate atmospheric wash halo behind the moon
-  paintOrganicBlob(ctx, cx, cy, r * 1.48, r * 1.42, seed + 1, {
-    fill: P.skyLight,
-    bleedColor: P.slateLight,
-    glazes: 3,
-    baseAlpha: 0.2,
-    roughness: 0.26,
+  paintOrganicBlob(ctx, cx, cy, r * 1.42, r * 1.38, seed + 1, {
+    fill: pal.moonHalo,
+    glazes: 2,
+    baseAlpha: 0.16,
+    roughness: 0.24,
+    innerLift: false,
   });
 
-  // Subtle dusty star flecks in warm graphite & pale gold
   const stars = [
-    { x: cx - r * 1.28, y: cy - r * 0.92 },
-    { x: cx + r * 1.24, y: cy - r * 0.72 },
-    { x: cx + r * 1.18, y: cy + r * 0.95 },
+    { x: cx - r * 1.24, y: cy - r * 0.88 },
+    { x: cx + r * 1.2, y: cy - r * 0.68 },
+    { x: cx + r * 1.12, y: cy + r * 0.9 },
   ];
   stars.forEach((s, idx) => {
-    ctx.save();
-    ctx.fillStyle = idx === 1 ? P.butterDeep : P.inkPencil;
-    ctx.globalAlpha = 0.55;
-    ctx.beginPath();
-    ctx.arc(s.x, s.y, idx === 1 ? 1.3 : 1.0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    paintSplashStar(ctx, s.x, s.y, idx === 1 ? 1.3 : 1.0, isNight ? pal.moonCream : pal.pencilInk, 0.75, seed + 30 + idx);
   });
 
-  // Shadowed lunar hemisphere in translucent dusty blue-gray wash
   paintOrganicBlob(ctx, cx, cy, r, r, seed + 2, {
-    fill: P.slateMid,
-    bleedColor: P.slateLight,
-    edgeColor: P.slateDeep,
-    glazes: 4,
-    baseAlpha: 0.2,
-    edgeAlpha: 0.22,
-    edgeWidth: 1.0,
+    fill: pal.cloudRim,
+    glazes: 2,
+    baseAlpha: isNight ? 0.42 : 0.22,
     roughness: 0.08,
+    innerLift: false,
   });
 
-  // Illuminated lunar portion using exact synodic terminator geometry
   const p = ((phaseFraction % 1) + 1) % 1;
   const illumination = (1 - Math.cos(2 * Math.PI * p)) / 2;
 
@@ -1449,81 +2183,39 @@ export function paintLunarPhaseOrb(
     const litPoly: Point2D[] = [];
     const steps = 28;
     const isWaxing = p < 0.5;
-    // Term factor in [-1, 1]: -1 = New, 0 = Quarter, +1 = Full
     const k = -Math.cos(2 * Math.PI * p);
 
     if (isWaxing) {
-      // Right outer limb from top (-pi/2) to bottom (+pi/2)
       for (let i = 0; i <= steps; i++) {
         const a = -Math.PI / 2 + (i / steps) * Math.PI;
-        litPoly.push({
-          x: cx + Math.cos(a) * r,
-          y: cy + Math.sin(a) * r,
-        });
+        litPoly.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
       }
-      // Terminator from bottom (+pi/2) back to top (-pi/2)
       for (let i = steps; i >= 0; i--) {
         const a = -Math.PI / 2 + (i / steps) * Math.PI;
-        litPoly.push({
-          x: cx - k * Math.cos(a) * r,
-          y: cy + Math.sin(a) * r,
-        });
+        litPoly.push({ x: cx - k * Math.cos(a) * r, y: cy + Math.sin(a) * r });
       }
     } else {
-      // Left outer limb from top (-pi/2) counter-clockwise to bottom (+pi/2)
       for (let i = 0; i <= steps; i++) {
         const a = -Math.PI / 2 - (i / steps) * Math.PI;
-        litPoly.push({
-          x: cx + Math.cos(a) * r,
-          y: cy + Math.sin(a) * r,
-        });
+        litPoly.push({ x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r });
       }
-      // Terminator from bottom (+pi/2) back to top (-pi/2)
       for (let i = steps; i >= 0; i--) {
         const a = -Math.PI / 2 + (i / steps) * Math.PI;
-        litPoly.push({
-          x: cx + k * Math.cos(a) * r,
-          y: cy + Math.sin(a) * r,
-        });
+        litPoly.push({ x: cx + k * Math.cos(a) * r, y: cy + Math.sin(a) * r });
       }
     }
 
-    // Clear shadow pigment slightly beneath lit moon face with ivory paper tone
-    ctx.save();
-    traceClosedPath(ctx, litPoly);
-    ctx.globalAlpha = 0.88;
-    ctx.fillStyle = P.paperIvory;
-    ctx.fill();
-    ctx.restore();
-
     paintWatercolorWash(ctx, litPoly, seed + 12, {
-      fill: P.butterLight,
-      bleedColor: P.butterMid,
-      edgeColor: P.butterDeep,
-      glazes: 4,
-      baseAlpha: 0.25,
-      edgeAlpha: 0.22,
-      edgeWidth: 0.95,
+      fill: pal.moonCream,
+      bleedColor: '#FFFFFF',
+      edgeColor: pal.moonHalo,
+      glazes: 3,
+      baseAlpha: 0.48,
+      edgeAlpha: 0.24,
+      edgeWidth: 0.9,
       subdivisions: 1,
       roughness: 0.08,
+      innerLift: false,
     });
-
-    // Subtle graphite pencil mare stipple inside lit region when >= quarter moon
-    if (illumination >= 0.35) {
-      const mareX = cx + (isWaxing ? r * 0.24 : -r * 0.24);
-      const mareY = cy - r * 0.14;
-      paintOrganicBlob(ctx, mareX, mareY, r * 0.22, r * 0.16, seed + 18, {
-        fill: P.earthLight,
-        glazes: 2,
-        baseAlpha: 0.18,
-      });
-    }
   }
-
-  // Delicate graphite pencil outer lunar contour
-  drawPencilArc(ctx, cx, cy, r * (0.98 + (rng() - 0.5) * 0.02), 0.1, Math.PI * 1.95, seed + 25, {
-    color: P.slateDeep,
-    width: 0.95,
-    alpha: 0.56,
-  });
 }

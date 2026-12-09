@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
-import { convertTemp, describeWeatherCode, formatSpeed } from '../services/weatherApi';
-import { HourlyPoint, TemperatureUnit } from '../types/weather';
+import { convertTemp, formatSpeed } from '../services/weatherApi';
+import { describeSky, SkyDescription } from '../services/weatherLogicEngine';
+import { HourlyPoint, TemperatureUnit, TimeOfDayTone } from '../types/weather';
 import { WatercolorWeatherGlyph } from './WatercolorWeatherGlyph';
 
 interface HourlySkyArcProps {
   hourly: HourlyPoint[];
   unit: TemperatureUnit;
+  paperTone?: TimeOfDayTone;
   precipitationBannerCue?: string | null;
+  currentSky?: SkyDescription;
 }
 
 function buildSplineCoords(
@@ -45,7 +48,13 @@ function buildSplineCoords(
   return { coords, linePath, areaPath };
 }
 
-export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySkyArcProps) {
+export function HourlySkyArc({
+  hourly,
+  unit,
+  paperTone = 'day',
+  precipitationBannerCue,
+  currentSky,
+}: HourlySkyArcProps) {
   const mobilePoints = useMemo(() => hourly.slice(0, 24), [hourly]);
   const desktopPoints = useMemo(
     () => hourly.filter((_, idx) => idx % 2 === 0).slice(0, 12),
@@ -63,10 +72,27 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
 
   if (mobilePoints.length === 0) return null;
 
+  const resolvePointSky = (pt: HourlyPoint): SkyDescription => {
+    if (pt.hourLabel === 'Şimdi' && currentSky) {
+      return currentSky;
+    }
+    return describeSky({
+      weatherCode: pt.weatherCode,
+      cloudCover: pt.cloudCover ?? null,
+      precipitation: pt.precipitation,
+      isDay: pt.isDay,
+      windSpeed: pt.windSpeed,
+      temperature: pt.temperature,
+      apparentTemperature: pt.apparentTemperature,
+      timeIso: pt.timeIso,
+      paperTone,
+    });
+  };
+
   const svgHeight = 92;
 
-  // Mobile 24-hour smooth horizontal touch track (64px per hour column)
-  const mobileColWidth = 64;
+  // Mobile 24-hour smooth snap horizontal touch track (68px per hour column for 44px icon)
+  const mobileColWidth = 68;
   const mobileSvgWidth = Math.max(mobilePoints.length * mobileColWidth, mobileColWidth);
   const mobileSpline = buildSplineCoords(
     mobilePoints,
@@ -90,10 +116,7 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
 
   const activePoint =
     mobilePoints.find((p) => p.timeIso === selectedTimeIso) ?? mobilePoints[0];
-  const activeCondition = describeWeatherCode(
-    activePoint.weatherCode,
-    activePoint.isDay
-  );
+  const activeSky = resolvePointSky(activePoint);
 
   const desktopFallbackIso =
     desktopPoints.find((p) => p.timeIso === selectedTimeIso)?.timeIso ??
@@ -101,32 +124,37 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
     '';
 
   return (
-    <section aria-labelledby="hourly-arc-heading" className="py-6 sm:py-8">
+    <section
+      id="section-hourly"
+      aria-labelledby="hourly-arc-heading"
+      className="py-6 sm:py-8 scroll-mt-16 md:scroll-mt-6"
+    >
       <div className="flex flex-wrap items-baseline justify-between gap-2 mb-4 sm:mb-5">
         <h2
           id="hourly-arc-heading"
-          className="font-editorial text-xl sm:text-2xl font-medium text-[#2F2721]"
+          className="font-editorial text-xl sm:text-2xl font-medium text-[var(--ink-umber)]"
         >
           Saatlik Tahmin
         </h2>
-        <p className="hidden md:block text-xs text-[#6B5E52]">
+        <p className="hidden md:block text-xs text-[var(--ink-pencil)]">
           {precipitationBannerCue
             ? `${precipitationBannerCue} · İncelemek için bir saate dokunun`
             : 'Önümüzdeki 24 saat · İncelemek için bir saate dokunun'}
         </p>
-        <p className="md:hidden text-xs text-[#6B5E52]">
+        <p className="md:hidden text-xs text-[var(--ink-pencil)]">
           {precipitationBannerCue
             ? `${precipitationBannerCue} · Yana kaydırın`
             : '24 saat için yana kaydırın'}
         </p>
       </div>
 
-      {/* Dedicated Mobile 24-Hour Horizontal Touch Scroller */}
-      <div className="md:hidden overflow-x-auto no-scrollbar snap-x snap-proximity touch-pan-x overscroll-x-contain -mx-5 px-5">
+      {/* Dedicated Mobile 24-Hour Horizontal Snap Touch Scroller */}
+      <div className="md:hidden overflow-x-auto no-scrollbar snap-x snap-mandatory touch-pan-x overscroll-x-contain -mx-5 px-5">
         <div style={{ width: mobileSvgWidth }}>
           <div className="flex items-stretch">
             {mobileSpline.coords.map(({ pt, temp }) => {
               const isSelected = pt.timeIso === activePoint.timeIso;
+              const slotSky = resolvePointSky(pt);
               return (
                 <button
                   key={pt.timeIso}
@@ -134,13 +162,13 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
                   onClick={() => setSelectedTimeIso(pt.timeIso)}
                   aria-pressed={isSelected}
                   style={{ width: mobileColWidth }}
-                  className={`snap-start shrink-0 flex min-h-[44px] flex-col items-center gap-1.5 rounded-xl py-2 px-1 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#4E748C] ${
-                    isSelected ? 'bg-[#F5EFE3]/85' : 'active:bg-[#F5EFE3]/55'
+                  className={`snap-start shrink-0 flex min-h-[44px] flex-col items-center gap-1 rounded-[var(--radius-control)] py-2 px-1 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--ink-sky)] ${
+                    isSelected ? 'bg-[var(--paper-wash)]/85' : 'active:bg-[var(--paper-wash)]/55'
                   }`}
                 >
                   <span
                     className={`text-xs whitespace-nowrap tabular-nums ${
-                      isSelected ? 'font-medium text-[#9E5338]' : 'text-[#6B5E52]'
+                      isSelected ? 'font-medium text-[var(--ink-accent)]' : 'text-[var(--ink-pencil)]'
                     }`}
                   >
                     {pt.hourLabel}
@@ -148,16 +176,21 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
 
                   <WatercolorWeatherGlyph
                     weatherCode={pt.weatherCode}
+                    cloudCover={pt.cloudCover}
+                    precipitation={pt.precipitation}
                     isDay={pt.isDay}
                     windSpeed={pt.windSpeed ?? 0}
+                    paperTone={paperTone}
+                    scene={slotSky.sceneParams}
+                    label={slotSky.label}
                     size="sm"
                   />
 
-                  <span className="font-editorial text-lg tabular-nums text-[#2F2721]">
+                  <span className="font-editorial text-lg tabular-nums text-[var(--ink-umber)]">
                     {temp}°
                   </span>
 
-                  <span className="h-4 text-[11px] tabular-nums text-[#4E748C]">
+                  <span className="h-4 text-[11px] tabular-nums text-[var(--ink-sky)]">
                     {pt.precipitationProbability !== null && pt.precipitationProbability >= 15
                       ? `%${pt.precipitationProbability}`
                       : ''}
@@ -201,14 +234,14 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
                 y1={svgHeight - 6}
                 x2={mobileSvgWidth - mobileColWidth / 2}
                 y2={svgHeight - 6}
-                stroke="#D9CFC0"
+                stroke="var(--rule-pencil)"
                 strokeWidth="0.9"
               />
 
               <path
                 d={mobileSpline.linePath}
                 fill="none"
-                stroke="#9E5338"
+                stroke="var(--ink-accent)"
                 strokeWidth="1.75"
                 strokeLinecap="round"
               />
@@ -218,14 +251,14 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
                 return (
                   <g key={pt.timeIso}>
                     {isSelected && (
-                      <circle cx={x} cy={y} r="9" fill="#C47557" opacity="0.22" />
+                      <circle cx={x} cy={y} r="9" fill="var(--ink-accent)" opacity="0.22" />
                     )}
                     <circle
                       cx={x}
                       cy={y}
                       r={isSelected ? '4' : '2.2'}
-                      fill={isSelected ? '#9E5338' : '#FBF8F1'}
-                      stroke="#9E5338"
+                      fill={isSelected ? 'var(--ink-accent)' : 'var(--paper-ivory)'}
+                      stroke="var(--ink-accent)"
                       strokeWidth="1.4"
                     />
                   </g>
@@ -241,19 +274,20 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
         <div className="grid grid-cols-12 gap-1">
           {desktopSpline.coords.map(({ pt, temp }) => {
             const isSelected = pt.timeIso === desktopFallbackIso;
+            const slotSky = resolvePointSky(pt);
             return (
               <button
                 key={pt.timeIso}
                 type="button"
                 onClick={() => setSelectedTimeIso(pt.timeIso)}
                 aria-pressed={isSelected}
-                className={`group flex min-h-[44px] flex-col items-center gap-1.5 rounded-xl py-2 px-1 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#4E748C] ${
-                  isSelected ? 'bg-[#F5EFE3]/85' : 'hover:bg-[#F5EFE3]/45'
+                className={`group flex min-h-[44px] flex-col items-center gap-1 rounded-[var(--radius-control)] py-2 px-1 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--ink-sky)] ${
+                  isSelected ? 'bg-[var(--paper-wash)]/85' : 'hover:bg-[var(--paper-wash)]/45'
                 }`}
               >
                 <span
                   className={`text-xs whitespace-nowrap tabular-nums ${
-                    isSelected ? 'font-medium text-[#9E5338]' : 'text-[#6B5E52]'
+                    isSelected ? 'font-medium text-[var(--ink-accent)]' : 'text-[var(--ink-pencil)]'
                   }`}
                 >
                   {pt.hourLabel}
@@ -261,16 +295,21 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
 
                 <WatercolorWeatherGlyph
                   weatherCode={pt.weatherCode}
+                  cloudCover={pt.cloudCover}
+                  precipitation={pt.precipitation}
                   isDay={pt.isDay}
                   windSpeed={pt.windSpeed ?? 0}
+                  paperTone={paperTone}
+                  scene={slotSky.sceneParams}
+                  label={slotSky.label}
                   size="sm"
                 />
 
-                <span className="font-editorial text-lg tabular-nums text-[#2F2721]">
+                <span className="font-editorial text-lg tabular-nums text-[var(--ink-umber)]">
                   {temp}°
                 </span>
 
-                <span className="h-4 text-[11px] tabular-nums text-[#4E748C]">
+                <span className="h-4 text-[11px] tabular-nums text-[var(--ink-sky)]">
                   {pt.precipitationProbability !== null && pt.precipitationProbability >= 15
                     ? `%${pt.precipitationProbability}`
                     : ''}
@@ -313,14 +352,14 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
               y1={svgHeight - 6}
               x2={desktopSvgWidth - desktopPadX}
               y2={svgHeight - 6}
-              stroke="#D9CFC0"
+              stroke="var(--rule-pencil)"
               strokeWidth="0.9"
             />
 
             <path
               d={desktopSpline.linePath}
               fill="none"
-              stroke="#9E5338"
+              stroke="var(--ink-accent)"
               strokeWidth="1.75"
               strokeLinecap="round"
             />
@@ -330,14 +369,14 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
               return (
                 <g key={pt.timeIso}>
                   {isSelected && (
-                    <circle cx={x} cy={y} r="9" fill="#C47557" opacity="0.22" />
+                    <circle cx={x} cy={y} r="9" fill="var(--ink-accent)" opacity="0.22" />
                   )}
                   <circle
                     cx={x}
                     cy={y}
                     r={isSelected ? '4' : '2.4'}
-                    fill={isSelected ? '#9E5338' : '#FBF8F1'}
-                    stroke="#9E5338"
+                    fill={isSelected ? 'var(--ink-accent)' : 'var(--paper-ivory)'}
+                    stroke="var(--ink-accent)"
                     strokeWidth="1.4"
                   />
                 </g>
@@ -348,25 +387,25 @@ export function HourlySkyArc({ hourly, unit, precipitationBannerCue }: HourlySky
       </div>
 
       {/* Inline selected hour naturalist readout */}
-      <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-[#5A4E43]">
-        <span className="font-medium text-[#2F2721] tabular-nums">
+      <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-[var(--ink-walnut)]">
+        <span className="font-medium text-[var(--ink-umber)] tabular-nums">
           {activePoint.hourLabel}
         </span>
-        <span aria-hidden="true" className="text-[#6B5E52]">·</span>
-        <span>{activeCondition.conditionTitle}</span>
+        <span aria-hidden="true" className="text-[var(--ink-pencil)]">·</span>
+        <span>{activeSky.label}</span>
         {activePoint.apparentTemperature !== null && (
           <>
-            <span aria-hidden="true" className="text-[#6B5E52]">·</span>
+            <span aria-hidden="true" className="text-[var(--ink-pencil)]">·</span>
             <span className="tabular-nums">
               Hissedilen {convertTemp(activePoint.apparentTemperature, unit)}°
             </span>
           </>
         )}
-        <span aria-hidden="true" className="text-[#6B5E52]">·</span>
+        <span aria-hidden="true" className="text-[var(--ink-pencil)]">·</span>
         <span className="tabular-nums">
           Rüzgar {formatSpeed(activePoint.windSpeed, unit)}
         </span>
-        <span aria-hidden="true" className="text-[#6B5E52]">·</span>
+        <span aria-hidden="true" className="text-[var(--ink-pencil)]">·</span>
         <span className="tabular-nums">
           Yağış{' '}
           {activePoint.precipitationProbability !== null

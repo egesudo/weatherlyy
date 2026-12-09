@@ -1,17 +1,23 @@
 import { convertTemp } from '../services/weatherApi';
-import { SavedPlace, TemperatureUnit } from '../types/weather';
-import { LocatePenIcon, SearchPenIcon } from './WatercolorWeatherGlyph';
+import { PaperThemeId, SavedPlace, TemperatureUnit, TimeOfDayTone } from '../types/weather';
+import { PaperPalettePopover } from './PaperPalettePopover';
+import { PWAInstallButton } from './PWAInstallButton';
+import { ClosePenIcon, LocatePenIcon, SearchPenIcon } from './WatercolorWeatherGlyph';
 
 interface AlmanacHeaderProps {
   savedPlaces: SavedPlace[];
-  activePlaceId: string;
+  activePlaceId: string | null;
   savedTemps: Record<string, number>;
   unit: TemperatureUnit;
   locating: boolean;
+  paperTheme: PaperThemeId;
+  locationTone: TimeOfDayTone;
   onSelectPlace: (place: SavedPlace) => void;
+  onRemovePlace: (place: SavedPlace) => void;
   onLocateMe: () => void;
   onOpenSearch: () => void;
   onToggleUnit: () => void;
+  onChangePaperTheme: (themeId: PaperThemeId) => void;
 }
 
 export function AlmanacHeader({
@@ -20,14 +26,18 @@ export function AlmanacHeader({
   savedTemps,
   unit,
   locating,
+  paperTheme,
+  locationTone,
   onSelectPlace,
+  onRemovePlace,
   onLocateMe,
   onOpenSearch,
   onToggleUnit,
+  onChangePaperTheme,
 }: AlmanacHeaderProps) {
   return (
-    <header className="relative z-30 w-full">
-      <div className="mx-auto flex max-w-5xl items-center justify-between gap-4 px-4 py-2 sm:px-8 sm:py-5">
+    <header className="sticky top-0 z-30 w-full bg-[var(--paper-ivory)]/92 backdrop-blur-md pt-safe md:relative md:bg-transparent md:backdrop-blur-none md:pt-0">
+      <div className="mx-auto flex h-12 md:h-auto max-w-5xl items-center justify-between gap-3 sm:gap-8 px-4 md:px-8 md:py-4">
         {/* Zone 1: Single-line editorial wordmark */}
         <a
           href="#top"
@@ -35,15 +45,15 @@ export function AlmanacHeader({
             e.preventDefault();
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
-          className="font-editorial text-xl sm:text-2xl font-medium tracking-tight text-[#2F2721] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#4E748C]"
+          className="font-editorial text-lg sm:text-2xl font-medium tracking-tight text-[var(--ink-umber)] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--ink-sky)]"
         >
           Alder &amp; Sky
         </a>
 
-        {/* Zone 2: Saved places unboxed typographic navigation (desktop) */}
+        {/* Zone 2: Desktop saved cities bar */}
         <nav
-          aria-label="Kayıtlı yerler"
-          className="hidden md:flex items-center gap-6 overflow-x-auto no-scrollbar py-1"
+          aria-label="Kayıtlı şehirler"
+          className="hidden md:flex items-center gap-3 overflow-x-auto no-scrollbar py-0.5 min-w-0"
         >
           {savedPlaces.slice(0, 5).map((place) => {
             const isActive = place.id === activePlaceId;
@@ -52,69 +62,112 @@ export function AlmanacHeader({
               typeof rawTemp === 'number' ? `${convertTemp(rawTemp, unit)}°` : '';
 
             return (
-              <button
+              <div
                 key={place.id}
-                type="button"
-                onClick={() => onSelectPlace(place)}
-                data-active={isActive}
-                className={`pigment-underline min-h-[40px] px-1 text-sm transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#4E748C] ${
-                  isActive
-                    ? 'font-medium text-[#2F2721]'
-                    : 'text-[#5A4E43] hover:text-[#2F2721]'
-                }`}
+                className="inline-flex items-center shrink-0"
               >
-                <span>{place.name}</span>
-                {tempStr && (
-                  <span className="ml-1.5 tabular-nums text-[#6B5E52]">{tempStr}</span>
-                )}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectPlace(place)}
+                  data-active={isActive}
+                  className={`pigment-underline min-h-[44px] px-1.5 text-sm transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink-sky)] ${
+                    isActive
+                      ? 'font-medium text-[var(--ink-umber)]'
+                      : 'text-[var(--ink-walnut)] hover:text-[var(--ink-umber)]'
+                  }`}
+                >
+                  <span>{place.name}</span>
+                  {tempStr && (
+                    <span className="ml-1.5 tabular-nums text-[var(--ink-pencil)]">{tempStr}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRemovePlace(place)}
+                  aria-label={`${place.name} şehrini kaldır`}
+                  title={`${place.name} kaldır`}
+                  className="btn-almanac-icon -ml-1 text-[var(--ink-pencil)] hover:text-[var(--ink-accent)]"
+                >
+                  <ClosePenIcon className="h-3 w-3" />
+                </button>
+              </div>
             );
           })}
+
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            className="btn-almanac-ghost text-xs underline decoration-[var(--rule-pencil)] underline-offset-4"
+          >
+            + Şehir ekle
+          </button>
         </nav>
 
-        {/* Zone 3: Locate, Search & Unit switcher */}
-        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+        {/* Zone 3: Top-level Install, Locate, Search, Palette & Unit switcher (all >=44px tap targets) */}
+        <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0">
+          <PWAInstallButton variant="header" />
+
           <button
             type="button"
             onClick={onLocateMe}
             disabled={locating}
             title="Mevcut konumu kullan"
             aria-label="Mevcut konumu bul"
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 px-2 text-sm text-[#5A4E43] transition-colors duration-150 hover:text-[#2F2721] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4E748C]"
+            className="btn-almanac-icon lg:w-auto lg:px-2.5 text-sm"
           >
-            <LocatePenIcon className={`h-4 w-4 ${locating ? 'text-[#4E748C]' : 'text-[#5A4E43]'}`} />
-            <span className="hidden lg:inline">{locating ? 'Konum bulunuyor…' : 'Konum'}</span>
+            <LocatePenIcon
+              className={`h-4 w-4 ${locating ? 'text-[var(--ink-sky)]' : 'text-[var(--ink-walnut)]'}`}
+            />
+            <span className="hidden lg:inline">{locating ? 'Konum belirleniyor…' : 'Konum'}</span>
           </button>
 
           <button
             type="button"
             onClick={onOpenSearch}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 px-2 text-sm text-[#5A4E43] transition-colors duration-150 hover:text-[#2F2721] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4E748C]"
+            className="btn-almanac-icon sm:w-auto sm:px-2.5 text-sm"
             aria-label="Konum ara"
           >
-            <SearchPenIcon className="h-4 w-4 text-[#5A4E43]" />
+            <SearchPenIcon className="h-4 w-4 text-[var(--ink-walnut)]" />
             <span className="hidden sm:inline">Ara</span>
           </button>
 
-          <span aria-hidden="true" className="h-4 w-px bg-[#D9CFC0]" />
+          <PaperPalettePopover
+            paperTheme={paperTheme}
+            locationTone={locationTone}
+            onChangePaperTheme={onChangePaperTheme}
+          />
+
+          <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[var(--rule-pencil)]" />
 
           <button
             type="button"
             onClick={onToggleUnit}
             aria-label={`Sıcaklık birimini değiştir, şu an ${unit === 'C' ? 'Santigrat' : 'Fahrenhayt'}`}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center px-2 text-sm font-medium tabular-nums text-[#2F2721] transition-colors duration-150 hover:text-[#9E5338] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4E748C]"
+            className="btn-almanac-icon w-auto px-2 text-sm font-medium tabular-nums text-[var(--ink-umber)] hover:text-[var(--ink-accent)]"
           >
-            <span className={unit === 'C' ? 'text-[#9E5338] underline decoration-[#C47557]/50 underline-offset-4' : 'text-[#6B5E52]'}>
+            <span
+              className={
+                unit === 'C'
+                  ? 'text-[var(--ink-accent)] underline decoration-[var(--ink-accent)]/55 underline-offset-4'
+                  : 'text-[var(--ink-pencil)]'
+              }
+            >
               °C
             </span>
-            <span className="mx-1 text-[#D9CFC0]">/</span>
-            <span className={unit === 'F' ? 'text-[#9E5338] underline decoration-[#C47557]/50 underline-offset-4' : 'text-[#6B5E52]'}>
+            <span className="mx-0.5 text-[var(--rule-pencil)]">/</span>
+            <span
+              className={
+                unit === 'F'
+                  ? 'text-[var(--ink-accent)] underline decoration-[var(--ink-accent)]/55 underline-offset-4'
+                  : 'text-[var(--ink-pencil)]'
+              }
+            >
               °F
             </span>
           </button>
         </div>
       </div>
-      <div className="mx-auto max-w-5xl px-5 sm:px-8">
+      <div className="mx-auto max-w-5xl px-4 md:px-8">
         <div className="pencil-rule" />
       </div>
     </header>

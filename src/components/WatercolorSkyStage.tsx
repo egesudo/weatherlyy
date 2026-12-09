@@ -1,26 +1,17 @@
 import { useEffect, useRef } from 'react';
+import { SceneState } from '../types/weather';
 import {
-  getOrCreateCachedCanvas,
-  paintAnimatedAtmosphereOverlay,
-  paintHorizonPanoramaBase,
+  getOrCreateSceneLayerBundle,
+  renderAnimatedSceneFrame,
 } from '../watercolor/watercolorEngine';
-import { mapWeatherCodeToCondition } from '../watercolor/watercolorTypes';
 import { usePrefersReducedMotion } from './WatercolorCanvasWidgets';
 
 interface WatercolorSkyStageProps {
-  weatherCode: number;
-  isDay: boolean;
-  windSpeed?: number;
+  scene: SceneState;
 }
 
-export function WatercolorSkyStage({
-  weatherCode,
-  isDay,
-  windSpeed = 0,
-}: WatercolorSkyStageProps) {
+export function WatercolorSkyStage({ scene }: WatercolorSkyStageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const condition = mapWeatherCodeToCondition(weatherCode, isDay, windSpeed);
-  const windTierSpeed = Math.round(windSpeed / 4) * 4;
   const reducedMotion = usePrefersReducedMotion();
 
   useEffect(() => {
@@ -35,33 +26,17 @@ export function WatercolorSkyStage({
     canvas.width = Math.round(logicalW * dpr);
     canvas.height = Math.round(logicalH * dpr);
 
-    const staticHorizon = getOrCreateCachedCanvas(
-      `horizon:${condition}:${isDay}:${dpr}`,
+    const layerBundle = getOrCreateSceneLayerBundle(
+      scene,
       logicalW,
       logicalH,
       dpr,
-      (c, w, h) => paintHorizonPanoramaBase(c, w, h, condition, isDay)
+      'horizon'
     );
+    if (!layerBundle) return;
 
     const drawFrame = (elapsedSec: number) => {
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (staticHorizon) {
-        ctx.drawImage(staticHorizon, 0, 0);
-      }
-      ctx.scale(dpr, dpr);
-      paintAnimatedAtmosphereOverlay(
-        ctx,
-        logicalW,
-        logicalH,
-        condition,
-        isDay,
-        elapsedSec,
-        'horizon',
-        windTierSpeed
-      );
-      ctx.restore();
+      renderAnimatedSceneFrame(ctx, layerBundle, scene, elapsedSec);
     };
 
     if (reducedMotion) {
@@ -102,7 +77,7 @@ export function WatercolorSkyStage({
       document.removeEventListener('visibilitychange', handleVisibility);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [condition, isDay, windTierSpeed, reducedMotion]);
+  }, [scene, reducedMotion]);
 
   return (
     <div
@@ -110,17 +85,10 @@ export function WatercolorSkyStage({
       className="pointer-events-none relative w-full overflow-hidden select-none"
     >
       <div className="relative mx-auto max-w-5xl px-4 sm:px-8">
-        <div className="relative h-[128px] md:h-[210px] lg:h-[245px] w-full">
+        <div className="relative h-[136px] md:h-[210px] lg:h-[245px] w-full">
           <canvas
             ref={canvasRef}
-            className="h-full w-full object-cover wash-mask-panoramic opacity-95"
-          />
-          <div
-            className="pointer-events-none absolute inset-x-0 bottom-0 h-14"
-            style={{
-              background:
-                'linear-gradient(to bottom, rgba(251, 248, 241, 0) 0%, rgba(251, 248, 241, 0.85) 75%, rgba(251, 248, 241, 1) 100%)',
-            }}
+            className="h-full w-full object-contain sm:object-cover opacity-95"
           />
         </div>
       </div>

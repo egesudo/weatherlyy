@@ -1,3 +1,5 @@
+import { SceneState, TimeOfDayTone } from '../types/weather';
+
 export type WatercolorCondition =
   | 'clear'
   | 'mainlyClear'
@@ -15,7 +17,25 @@ export type WatercolorCondition =
   | 'sunrise'
   | 'sunset';
 
-export type DetailSymbolType = 'humidity' | 'wind' | 'uv' | 'sunrise' | 'sunset';
+export const ALL_WATERCOLOR_CONDITIONS: WatercolorCondition[] = [
+  'clear',
+  'mainlyClear',
+  'partlyCloudy',
+  'cloudy',
+  'overcast',
+  'fog',
+  'drizzle',
+  'lightRain',
+  'heavyRain',
+  'snow',
+  'snowShowers',
+  'thunderstorms',
+  'windy',
+  'sunrise',
+  'sunset',
+];
+
+export type DetailSymbolType = 'humidity' | 'precip' | 'aqi' | 'wind' | 'uv' | 'sunrise' | 'sunset';
 
 export type IllustrationTier = 'hero' | 'forecast' | 'detail' | 'horizon';
 
@@ -67,12 +87,17 @@ export const WATERCOLOR_PALETTE: WatercolorPalette = {
   earthMid: '#9C8269',
 };
 
+export function getPaperHexForTone(tone: TimeOfDayTone): string {
+  if (tone === 'night') return '#2B2622';
+  if (tone === 'twilight') return '#F6EDE0';
+  return '#FBF8F1';
+}
+
 export function mapWeatherCodeToCondition(
   weatherCode: number,
   isDay = true,
   windSpeedKmh = 0
 ): WatercolorCondition {
-  // Strong wind takes visual expression on dry/mild skies
   if (
     windSpeedKmh >= 28 &&
     (weatherCode === 0 || weatherCode === 1 || weatherCode === 2 || weatherCode === 3)
@@ -103,4 +128,44 @@ export function mapWeatherCodeToCondition(
   if (weatherCode >= 95) return 'thunderstorms';
 
   return isDay ? 'partlyCloudy' : 'cloudy';
+}
+
+export function mapSceneToCondition(scene: SceneState): WatercolorCondition {
+  // Art matches data: active precipitation takes priority; 0% cloud cover forces clear sky
+  if (scene.precipType === 'storm') return 'thunderstorms';
+  if (scene.precipType === 'snow') {
+    return scene.precipIntensity >= 0.55 ? 'snowShowers' : 'snow';
+  }
+  if (scene.precipType === 'rain') {
+    if (scene.precipIntensity >= 0.65) return 'heavyRain';
+    if (scene.precipIntensity <= 0.3) return 'drizzle';
+    return 'lightRain';
+  }
+
+  if (scene.weatherCode === 45 || scene.weatherCode === 48) return 'fog';
+
+  if (scene.cloud < 0.1) {
+    if (scene.paperTone === 'twilight' && scene.sunElevation >= -0.08 && scene.sunElevation <= 0.14) {
+      return scene.isDay ? 'sunset' : 'sunrise';
+    }
+    return scene.wind >= 28 ? 'windy' : 'clear';
+  }
+
+  if (scene.wind >= 28 && scene.cloud < 0.7) {
+    return 'windy';
+  }
+
+  if (scene.cloud < 0.3) return 'mainlyClear';
+  if (scene.cloud < 0.7) return 'partlyCloudy';
+  if (scene.cloud < 0.9) return 'cloudy';
+  return 'overcast';
+}
+
+export function quantizeSceneCacheKey(scene: SceneState, extra = ''): string {
+  const cloudBucket = scene.cloud <= 0.05 ? 0 : Math.min(4, Math.ceil(scene.cloud * 4));
+  const precipBucket = scene.precipIntensity <= 0 ? 0 : Math.min(3, Math.ceil(scene.precipIntensity * 3));
+  const windBucket = Math.min(3, Math.floor(scene.wind / 12));
+  const sunBucket = Math.round(scene.sunElevation * 8);
+  const moonBucket = scene.moonIlluminationPct < 3 ? -1 : Math.round(scene.moonPhase * 16);
+  return `${extra}:c${cloudBucket}:p${scene.precipType}${precipBucket}:d${scene.isDay ? 1 : 0}:s${sunBucket}:m${moonBucket}:w${windBucket}:t${scene.tempTint}:${scene.paperTone}:${scene.weatherCode}`;
 }

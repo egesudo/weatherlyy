@@ -1,16 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
+import { SceneState, TimeOfDayTone } from '../types/weather';
 import {
   getOrCreateCachedCanvas,
-  paintAnimatedAtmosphereOverlay,
+  getOrCreateSceneLayerBundle,
   paintDetailStaticLayer,
-  paintForecastStaticLayer,
-  paintHeroStaticLayer,
+  paintForecastStaticLayerFromScene,
   paintLunarPhaseOrb,
+  renderAnimatedSceneFrame,
 } from '../watercolor/watercolorEngine';
 import {
   DetailSymbolType,
-  mapWeatherCodeToCondition,
-  WatercolorCondition,
+  quantizeSceneCacheKey,
 } from '../watercolor/watercolorTypes';
 
 export function usePrefersReducedMotion(): boolean {
@@ -31,9 +31,7 @@ export function usePrefersReducedMotion(): boolean {
 }
 
 interface HeroIllustrationProps {
-  weatherCode: number;
-  isDay: boolean;
-  windSpeed?: number;
+  scene: SceneState;
   conditionLabel: string;
   width?: number;
   height?: number;
@@ -41,17 +39,13 @@ interface HeroIllustrationProps {
 }
 
 export function WatercolorHeroIllustration({
-  weatherCode,
-  isDay,
-  windSpeed = 0,
+  scene,
   conditionLabel,
-  width = 236,
-  height = 172,
+  width = 148,
+  height = 114,
   className = '',
 }: HeroIllustrationProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const condition: WatercolorCondition = mapWeatherCodeToCondition(weatherCode, isDay, windSpeed);
-  const windTierSpeed = Math.round(windSpeed / 4) * 4;
   const reducedMotion = usePrefersReducedMotion();
 
   useEffect(() => {
@@ -64,33 +58,11 @@ export function WatercolorHeroIllustration({
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
 
-    const staticLayer = getOrCreateCachedCanvas(
-      `hero:${condition}:${isDay}:${width}x${height}:${dpr}`,
-      width,
-      height,
-      dpr,
-      (c, w, h) => paintHeroStaticLayer(c, w, h, condition, isDay)
-    );
+    const layerBundle = getOrCreateSceneLayerBundle(scene, width, height, dpr, 'hero');
+    if (!layerBundle) return;
 
     const drawFrame = (elapsedSec: number) => {
-      ctx.save();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      if (staticLayer) {
-        ctx.drawImage(staticLayer, 0, 0);
-      }
-      ctx.scale(dpr, dpr);
-      paintAnimatedAtmosphereOverlay(
-        ctx,
-        width,
-        height,
-        condition,
-        isDay,
-        elapsedSec,
-        'hero',
-        windTierSpeed
-      );
-      ctx.restore();
+      renderAnimatedSceneFrame(ctx, layerBundle, scene, elapsedSec);
     };
 
     if (reducedMotion) {
@@ -132,7 +104,7 @@ export function WatercolorHeroIllustration({
       document.removeEventListener('visibilitychange', handleVisibility);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [condition, isDay, windTierSpeed, reducedMotion, width, height]);
+  }, [scene, reducedMotion, width, height]);
 
   return (
     <canvas
@@ -140,30 +112,25 @@ export function WatercolorHeroIllustration({
       role="img"
       aria-label={`${conditionLabel} suluboya çizimi`}
       style={{ width, height }}
-      className={`shrink-0 select-none wash-mask-panoramic ${className}`}
+      className={`shrink-0 select-none ${className}`}
     />
   );
 }
 
 interface ForecastCanvasProps {
-  weatherCode: number;
-  isDay?: boolean;
-  windSpeed?: number;
+  scene: SceneState;
   size?: number;
   label: string;
   className?: string;
 }
 
 export function WatercolorForecastCanvas({
-  weatherCode,
-  isDay = true,
-  windSpeed = 0,
-  size = 38,
+  scene,
+  size = 46,
   label,
   className = '',
 }: ForecastCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const condition = mapWeatherCodeToCondition(weatherCode, isDay, windSpeed);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -171,23 +138,24 @@ export function WatercolorForecastCanvas({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(size * dpr);
-    canvas.height = Math.round(size * dpr);
+    const supersample = 3;
+    canvas.width = Math.round(size * supersample);
+    canvas.height = Math.round(size * supersample);
 
+    const cacheKey = quantizeSceneCacheKey(scene, `forecast3x:${size}`);
     const cached = getOrCreateCachedCanvas(
-      `forecast:${condition}:${isDay}:${size}:${dpr}`,
+      cacheKey,
       size,
       size,
-      dpr,
-      (c, w, h) => paintForecastStaticLayer(c, w, h, condition, isDay)
+      supersample,
+      (c, w, h) => paintForecastStaticLayerFromScene(c, w, h, scene, size)
     );
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (cached) {
       ctx.drawImage(cached, 0, 0);
     }
-  }, [condition, isDay, size]);
+  }, [scene, size]);
 
   return (
     <canvas
@@ -204,6 +172,7 @@ interface DetailSymbolProps {
   symbol: DetailSymbolType;
   label: string;
   size?: number;
+  paperTone?: TimeOfDayTone;
   className?: string;
 }
 
@@ -211,6 +180,7 @@ export function WatercolorDetailSymbol({
   symbol,
   label,
   size = 28,
+  paperTone = 'day',
   className = '',
 }: DetailSymbolProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -221,23 +191,23 @@ export function WatercolorDetailSymbol({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(size * dpr);
-    canvas.height = Math.round(size * dpr);
+    const supersample = 3;
+    canvas.width = Math.round(size * supersample);
+    canvas.height = Math.round(size * supersample);
 
     const cached = getOrCreateCachedCanvas(
-      `detail:${symbol}:${size}:${dpr}`,
+      `detail3x:${symbol}:${paperTone}:${size}`,
       size,
       size,
-      dpr,
-      (c, w, h) => paintDetailStaticLayer(c, w, h, symbol)
+      supersample,
+      (c, w, h) => paintDetailStaticLayer(c, w, h, symbol, paperTone, size)
     );
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (cached) {
       ctx.drawImage(cached, 0, 0);
     }
-  }, [symbol, size]);
+  }, [symbol, size, paperTone]);
 
   return (
     <canvas
@@ -254,6 +224,7 @@ interface LunarCanvasProps {
   phaseFraction: number;
   phaseName: string;
   size?: number;
+  paperTone?: TimeOfDayTone;
   className?: string;
 }
 
@@ -261,6 +232,7 @@ export function WatercolorLunarCanvas({
   phaseFraction,
   phaseName,
   size = 76,
+  paperTone = 'day',
   className = '',
 }: LunarCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -277,18 +249,18 @@ export function WatercolorLunarCanvas({
 
     const quantized = Math.round(phaseFraction * 32);
     const cached = getOrCreateCachedCanvas(
-      `lunar:${quantized}:${size}:${dpr}`,
+      `lunar:${quantized}:${paperTone}:${size}:${dpr}`,
       size,
       size,
       dpr,
-      (c, w, h) => paintLunarPhaseOrb(c, w, h, phaseFraction)
+      (c, w, h) => paintLunarPhaseOrb(c, w, h, phaseFraction, paperTone)
     );
 
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     if (cached) {
       ctx.drawImage(cached, 0, 0);
     }
-  }, [phaseFraction, size]);
+  }, [phaseFraction, size, paperTone]);
 
   return (
     <canvas

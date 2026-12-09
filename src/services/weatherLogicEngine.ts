@@ -2,17 +2,21 @@ import {
   CurrentWeather,
   DailyForecast,
   HourlyPoint,
+  ScenePrecipType,
+  SceneState,
+  SceneTempTint,
   TemperatureUnit,
+  TimeOfDayTone,
   WeatherBundle,
 } from '../types/weather';
 import {
   WatercolorCondition,
-  mapWeatherCodeToCondition,
+  mapSceneToCondition,
 } from '../watercolor/watercolorTypes';
+import { calculateAstronomySummary } from './astronomyCalculator';
 import {
   compassDirection,
   convertTemp,
-  describeWeatherCode,
   formatSpeed,
   uvDescription,
 } from './weatherApi';
@@ -105,13 +109,443 @@ export interface UvAnalysis {
 
 export interface WeatherInsightsReport {
   conditionTitle: string;
+  scene: SceneState;
   watercolorCondition: WatercolorCondition;
+  adviceSentence: string;
   temperature: TemperatureAnalysis;
   precipitation: PrecipitationAnalysis;
   wind: WindAnalysis;
   uv: UvAnalysis;
   primaryInsight: WeatherInsight;
   rankedInsights: WeatherInsight[];
+}
+
+export interface SkyDataInput {
+  weatherCode: number;
+  cloudCover: number | null;
+  isDay: boolean;
+  precipitation?: number | null;
+  rain?: number | null;
+  showers?: number | null;
+  snowfall?: number | null;
+  windSpeed?: number | null;
+  temperature?: number | null;
+  apparentTemperature?: number | null;
+  timeIso?: string;
+  latitude?: number;
+  longitude?: number;
+  utcOffsetSeconds?: number;
+  paperTone?: TimeOfDayTone;
+  sunElevationOverride?: number;
+  moonPhaseOverride?: number;
+  moonIlluminationPctOverride?: number;
+}
+
+export interface SkyDescription {
+  label: string;
+  iconKey: WatercolorCondition;
+  sceneParams: SceneState;
+}
+
+export interface DailySkyDescription {
+  label: string;
+  iconKey: WatercolorCondition;
+  precipMmText: string | null;
+  sceneParams: SceneState;
+}
+
+function isWeatherBundle(data: WeatherBundle | SkyDataInput): data is WeatherBundle {
+  return 'current' in data && 'place' in data;
+}
+
+function inferCloudPctFromWmo(code: number): number {
+  if (code === 0) return 0;
+  if (code === 1) return 20;
+  if (code === 2) return 50;
+  if (code === 3 || code === 45 || code === 48) return 95;
+  return 85;
+}
+
+function cloudBandLabel(cloudPct: number, isDay: boolean): {
+  label: string;
+  iconKey: WatercolorCondition;
+} {
+  if (cloudPct < 10) {
+    return {
+      label: isDay ? 'Açık' : 'Açık Gece',
+      iconKey: 'clear',
+    };
+  }
+  if (cloudPct < 30) {
+    return {
+      label: 'Az Bulutlu',
+      iconKey: 'mainlyClear',
+    };
+  }
+  if (cloudPct < 70) {
+    return {
+      label: 'Parçalı Bulutlu',
+      iconKey: 'partlyCloudy',
+    };
+  }
+  if (cloudPct < 90) {
+    return {
+      label: 'Çok Bulutlu',
+      iconKey: 'cloudy',
+    };
+  }
+  return {
+    label: 'Kapalı',
+    iconKey: 'overcast',
+  };
+}
+
+/**
+ * Single Source of Truth for sky classification, Turkish condition label, iconKey, and SceneState.
+ * Used by Hero label, Hourly "Şimdi" line, advice sentence, icons, and Hero art.
+ */
+export function describeSky(data: WeatherBundle | SkyDataInput): SkyDescription {
+  const input: SkyDataInput = isWeatherBundle(data)
+    ? {
+        weatherCode: data.current.weatherCode,
+        cloudCover: data.current.cloudCover,
+        isDay: data.current.isDay,
+        precipitation: data.current.precipitation,
+        rain: data.current.rain,
+        showers: data.current.showers,
+        snowfall: data.current.snowfall,
+        windSpeed: data.current.windSpeed ?? data.hourly[0]?.windSpeed ?? 0,
+        temperature: data.current.temperature,
+        apparentTemperature: data.current.apparentTemperature,
+        timeIso: data.current.timeIso,
+        latitude: data.place.latitude,
+        longitude: data.place.longitude,
+        utcOffsetSeconds: data.utcOffsetSeconds,
+      }
+    : data;
+
+  const lat = input.latitude ?? 41.01;
+  const lon = input.longitude ?? 28.98;
+  const timeIso = input.timeIso ?? (input.isDay ? '2026-06-15T13:00' : '2026-06-15T23:00');
+  const utcOffset = input.utcOffsetSeconds ?? 10800;
+
+  const astronomy = calculateAstronomySummary(lat, lon, timeIso, utcOffset);
+  const solarAltDeg = astronomy.solarAltitudeDeg;
+  const computedSunElevation = Math.max(
+    -1,
+    Math.min(1, Math.round((solarAltDeg / 65) * 100) / 100)
+  );
+  const sunElevation =
+    input.sunElevationOverride ??
+    (input.isDay && computedSunElevation < 0
+      ? 0.25
+      : !input.isDay && computedSunElevation > 0
+        ? -0.25
+        : computedSunElevation);
+
+  const moonPhase = Math.max(
+    0,
+    Math.min(1, input.moonPhaseOverride ?? astronomy.lunar.phaseFraction)
+  );
+  const moonIlluminationPct =
+    input.moonIlluminationPctOverride ??
+    Math.round(((1 - Math.cos(2 * Math.PI * moonPhase)) / 2) * 1000) / 10;
+
+  const rawCloudPct =
+    input.cloudCover !== null && input.cloudCover !== undefined
+      ? Math.max(0, Math.min(100, input.cloudCover))
+      : inferCloudPctFromWmo(input.weatherCode);
+  const cloud = rawCloudPct / 100;
+
+  const wetMm = Math.max(
+    input.precipitation ?? 0,
+    input.rain ?? 0,
+    input.showers ?? 0,
+    input.snowfall ?? 0
+  );
+  const code = input.weatherCode;
+  const isStormCode = code >= 95;
+  const isSnowCode =
+    (code >= 71 && code <= 77) || code === 85 || code === 86 || (input.snowfall ?? 0) > 0;
+  const isDrizzleCode = code >= 51 && code <= 57;
+  const isRainCode =
+    isDrizzleCode ||
+    (code >= 61 && code <= 67) ||
+    (code >= 80 && code <= 82) ||
+    wetMm > 0.05;
+
+  let precipType: ScenePrecipType = 'none';
+  if (isStormCode) precipType = 'storm';
+  else if (isSnowCode) precipType = 'snow';
+  else if (isRainCode) precipType = 'rain';
+
+  let precipIntensity = 0;
+  if (precipType !== 'none') {
+    const mmScale = Math.min(1, wetMm / 8);
+    const codeFloor =
+      isStormCode || code === 65 || code === 82 || code === 75
+        ? 0.85
+        : code === 63 || code === 81 || code === 73 || code === 85 || code === 86
+          ? 0.65
+          : isDrizzleCode
+            ? 0.22
+            : 0.42;
+    precipIntensity = Math.max(codeFloor, mmScale);
+  }
+
+  const wind = Math.max(0, input.windSpeed ?? 0);
+  const refTemp = input.apparentTemperature ?? input.temperature ?? 18;
+  const tempTint: SceneTempTint = refTemp <= 8 ? 'cold' : refTemp >= 23 ? 'warm' : 'mild';
+
+  let paperTone: TimeOfDayTone = input.paperTone ?? 'day';
+  if (!input.paperTone) {
+    if (!input.isDay && solarAltDeg < -6) {
+      paperTone = 'night';
+    } else if (solarAltDeg >= -6 && solarAltDeg <= 6) {
+      paperTone = 'twilight';
+    } else if (!input.isDay) {
+      paperTone = 'night';
+    } else {
+      paperTone = 'day';
+    }
+  }
+
+  const sceneParams: SceneState = {
+    cloud,
+    precipIntensity,
+    precipType,
+    isDay: input.isDay,
+    sunElevation,
+    moonPhase,
+    moonIlluminationPct,
+    wind,
+    tempTint,
+    paperTone,
+    weatherCode: code,
+  };
+
+  let label: string;
+  let iconKey: WatercolorCondition;
+
+  if (precipType === 'storm') {
+    label = 'Gök Gürültülü Sağanak';
+    iconKey = 'thunderstorms';
+  } else if (precipType === 'snow') {
+    const heavySnow = code === 85 || code === 86 || code === 75 || wetMm >= 2.0;
+    label = heavySnow ? 'Kar Sağanağı' : 'Kar Yağışlı';
+    iconKey = heavySnow ? 'snowShowers' : 'snow';
+  } else if (precipType === 'rain') {
+    if (isDrizzleCode || (wetMm > 0.05 && wetMm < 0.4 && code < 60)) {
+      label = 'Çisenti';
+      iconKey = 'drizzle';
+    } else if (code === 65 || code === 82 || wetMm >= 6.0) {
+      label = 'Şiddetli Yağmur';
+      iconKey = 'heavyRain';
+    } else if (code === 63 || code === 81 || wetMm >= 2.0) {
+      label = 'Orta Yağmur';
+      iconKey = 'heavyRain';
+    } else {
+      label = 'Hafif Yağmur';
+      iconKey = 'lightRain';
+    }
+  } else if (code === 45 || code === 48) {
+    label = code === 48 ? 'Kırağılı Sis' : 'Sisli';
+    iconKey = 'fog';
+  } else {
+    const band = cloudBandLabel(rawCloudPct, input.isDay);
+    label = band.label;
+    iconKey = band.iconKey;
+  }
+
+  return {
+    label,
+    iconKey,
+    sceneParams,
+  };
+}
+
+/**
+ * Classifies 7-day daily rows using daily precipitationSum + weatherCode so days
+ * with differing rainfall amounts show distinct labels, icons, and mm readouts.
+ */
+export function describeDailySky(
+  day: DailyForecast,
+  paperTone: TimeOfDayTone = 'day'
+): DailySkyDescription {
+  const code = day.weatherCode;
+  const mm = day.precipitationSum ?? 0;
+  const hasMeasurableRain = day.precipitationSum !== null && day.precipitationSum >= 0.1;
+
+  const isStorm = code >= 95;
+  const isSnow = (code >= 71 && code <= 77) || code === 85 || code === 86;
+  const isRainCode = (code >= 51 && code <= 67) || (code >= 80 && code <= 82);
+  const isFog = code === 45 || code === 48;
+  const isDrizzleCode = code >= 51 && code <= 57;
+
+  let label: string;
+  let iconKey: WatercolorCondition;
+  let cloud = 0.5;
+  let precipType: ScenePrecipType = 'none';
+  let precipIntensity = 0;
+
+  if (isStorm) {
+    label = 'Fırtına';
+    iconKey = 'thunderstorms';
+    cloud = 0.95;
+    precipType = 'storm';
+    precipIntensity = 0.9;
+  } else if (isSnow) {
+    const heavy = code === 85 || code === 86 || code === 75 || mm >= 4;
+    label = heavy ? 'Kar Sağanağı' : 'Kar';
+    iconKey = heavy ? 'snowShowers' : 'snow';
+    cloud = 0.92;
+    precipType = 'snow';
+    precipIntensity = heavy ? 0.75 : 0.45;
+  } else if (isRainCode || mm >= 0.2) {
+    precipType = 'rain';
+    cloud = mm >= 5 ? 0.92 : 0.78;
+    if (mm >= 15 || code === 65 || code === 82) {
+      label = 'Şiddetli Yağmur';
+      iconKey = 'heavyRain';
+      precipIntensity = 0.92;
+    } else if (mm >= 5 || code === 63 || code === 81) {
+      label = 'Orta Yağmur';
+      iconKey = 'heavyRain';
+      precipIntensity = 0.68;
+    } else if (mm >= 1.2 || code === 61 || code === 66 || code === 80) {
+      label = 'Hafif Yağmur';
+      iconKey = 'lightRain';
+      precipIntensity = 0.44;
+    } else if (isDrizzleCode || mm >= 0.2) {
+      label = 'Çisenti';
+      iconKey = 'drizzle';
+      precipIntensity = 0.24;
+    } else {
+      label = 'Hafif Yağmur';
+      iconKey = 'lightRain';
+      precipIntensity = 0.35;
+    }
+  } else if (isFog) {
+    label = 'Sisli';
+    iconKey = 'fog';
+    cloud = 0.9;
+  } else if (code === 0) {
+    label = 'Açık';
+    iconKey = 'clear';
+    cloud = 0.04;
+  } else if (code === 1) {
+    label = 'Az Bulutlu';
+    iconKey = 'mainlyClear';
+    cloud = 0.2;
+  } else if (code === 2) {
+    label = 'Parçalı Bulutlu';
+    iconKey = 'partlyCloudy';
+    cloud = 0.5;
+  } else {
+    label = 'Kapalı';
+    iconKey = 'overcast';
+    cloud = 0.94;
+  }
+
+  const precipMmText =
+    hasMeasurableRain || precipType !== 'none'
+      ? `${mm.toFixed(1)} mm`
+      : null;
+
+  const sceneParams: SceneState = {
+    cloud,
+    precipIntensity,
+    precipType,
+    isDay: true,
+    sunElevation: 0.48,
+    moonPhase: 0.25,
+    moonIlluminationPct: 50,
+    wind: Math.max(0, day.windSpeedMax ?? 0),
+    tempTint: day.tempMax <= 8 ? 'cold' : day.tempMax >= 24 ? 'warm' : 'mild',
+    paperTone,
+    weatherCode: code,
+  };
+
+  return {
+    label,
+    iconKey,
+    precipMmText,
+    sceneParams,
+  };
+}
+
+export function deriveScene(data: WeatherBundle): SceneState {
+  return describeSky(data).sceneParams;
+}
+
+export function buildAdvice(data: WeatherBundle, unit: TemperatureUnit = 'C'): string {
+  const sky = describeSky(data);
+  const scene = sky.sceneParams;
+  const next12h = data.hourly.slice(0, 12);
+  const today = data.daily[0];
+
+  const probs = next12h
+    .map((h) => h.precipitationProbability)
+    .filter((v): v is number => v !== null);
+  const maxPrecipProb12h =
+    probs.length > 0 ? Math.max(...probs) : (today?.precipitationProbMax ?? 0);
+
+  const summedMm12h =
+    Math.round(
+      next12h.reduce((sum, h) => sum + (h.precipitation ?? 0), 0) * 10
+    ) / 10;
+
+  const windSpeeds = next12h
+    .map((h) => h.windSpeed)
+    .filter((v): v is number => v !== null);
+  const peakWind12h = Math.max(
+    scene.wind,
+    windSpeeds.length > 0 ? Math.max(...windSpeeds) : 0,
+    data.current.windGusts ?? 0
+  );
+
+  const feelsRaw = data.current.apparentTemperature ?? data.current.temperature;
+  const feelsDisplay = convertTemp(feelsRaw, unit);
+  const uvMax = today?.uvIndexMax ?? null;
+
+  let yesterdayClause = '';
+  if (data.yesterdayTempCelsius !== null && Number.isFinite(data.yesterdayTempCelsius)) {
+    const rawDiff = data.current.temperature - data.yesterdayTempCelsius;
+    const displayDiff =
+      unit === 'F' ? Math.round(Math.abs((rawDiff * 9) / 5)) : Math.round(Math.abs(rawDiff));
+    if (displayDiff >= 1) {
+      yesterdayClause =
+        rawDiff > 0
+          ? `dünden ${displayDiff}° daha sıcak`
+          : `dünden ${displayDiff}° daha soğuk`;
+    } else {
+      yesterdayClause = 'dünle aynı sıcaklıkta';
+    }
+  }
+
+  const windPart = formatSpeed(peakWind12h, unit);
+  const uvPart =
+    uvMax !== null && uvMax >= 6 && scene.isDay
+      ? `, UV ${Math.round(uvMax)} (${uvDescription(uvMax).toLowerCase()})`
+      : '';
+
+  let bodyClause: string;
+  if (scene.precipType === 'storm') {
+    bodyClause = `Önümüzdeki 12 saatte %${Math.round(maxPrecipProb12h)} olasılıkla ${summedMm12h.toFixed(1)} mm ${sky.label.toLowerCase()}, ${windPart} rüzgar ve ${feelsDisplay}° hissedilen sıcaklık bekleniyor${uvPart}`;
+  } else if (scene.precipType === 'snow' || (next12h.some((h) => isSnowWeatherCode(h.weatherCode)) && (maxPrecipProb12h >= 35 || summedMm12h >= 0.2))) {
+    bodyClause = `Önümüzdeki 12 saatte %${Math.round(maxPrecipProb12h)} olasılıkla ${summedMm12h.toFixed(1)} mm kar yağışı, ${feelsDisplay}° hissedilen sıcaklık ve ${windPart} rüzgar etkili olacak${uvPart}`;
+  } else if (maxPrecipProb12h >= 40 || summedMm12h >= 0.4 || scene.precipIntensity > 0) {
+    bodyClause = `Önümüzdeki 12 saatte %${Math.round(maxPrecipProb12h)} yağış olasılığıyla toplam ${summedMm12h.toFixed(1)} mm yağmur, ${feelsDisplay}° hissedilen sıcaklık ve ${windPart} rüzgar bekleniyor${uvPart}`;
+  } else if (peakWind12h >= WEATHER_THRESHOLDS.windWindyKmh) {
+    bodyClause = `Önümüzdeki 12 saatte yağış beklenmezken (%${Math.round(maxPrecipProb12h)}, ${summedMm12h.toFixed(1)} mm) ${windPart} rüzgar ve ${feelsDisplay}° hissedilen sıcaklık öne çıkıyor${uvPart}`;
+  } else if (uvMax !== null && uvMax >= WEATHER_THRESHOLDS.uvHighMin && scene.isDay) {
+    bodyClause = `Önümüzdeki 12 saatte %${Math.round(maxPrecipProb12h)} yağış olasılığı (${summedMm12h.toFixed(1)} mm) ve ${windPart} esinti eşliğinde ${feelsDisplay}° hissedilirken UV indeksi ${Math.round(uvMax)} düzeyine çıkacak`;
+  } else {
+    const normalizedSky = sky.label === 'Açık Gece' ? 'açık gökyüzüyle' : `${sky.label.toLowerCase()} gökyüzüyle`;
+    bodyClause = `Önümüzdeki 12 saat ${normalizedSky} %${Math.round(maxPrecipProb12h)} yağış olasılığı (${summedMm12h.toFixed(1)} mm), ${feelsDisplay}° hissedilen sıcaklık ve ${windPart} rüzgarla geçecek${uvPart}`;
+  }
+
+  return yesterdayClause ? `${bodyClause}; hava ${yesterdayClause}.` : `${bodyClause}.`;
 }
 
 function getLocalDaypart(isoTime: string): string {
@@ -439,17 +873,16 @@ export function analyzeWeather(
   const { current, hourly, daily } = bundle;
   const today = daily[0];
 
-  const { conditionTitle } = describeWeatherCode(current.weatherCode, current.isDay);
-  const watercolorCondition = mapWeatherCodeToCondition(
-    current.weatherCode,
-    current.isDay,
-    current.windSpeed ?? 0
-  );
+  const sky = describeSky(bundle);
+  const scene = sky.sceneParams;
+  const adviceSentence = buildAdvice(bundle, unit);
+  const conditionTitle = sky.label;
+  const watercolorCondition = sky.iconKey ?? mapSceneToCondition(scene);
 
   const temperature = analyzeTemperature(current, hourly, today, unit);
   const precipitation = analyzePrecipitation(current, hourly, today);
   const wind = analyzeWind(current, hourly, today, unit);
-  const uv = analyzeUv(today, current.isDay);
+  const uv = analyzeUv(today, scene.isDay);
 
   const candidates: WeatherInsight[] = [];
 
@@ -632,7 +1065,9 @@ export function analyzeWeather(
 
   return {
     conditionTitle,
+    scene,
     watercolorCondition,
+    adviceSentence,
     temperature,
     precipitation,
     wind,

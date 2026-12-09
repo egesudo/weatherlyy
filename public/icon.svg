@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#FBF8F1"/>
+  <defs>
+    <radialGradient id="sunGlow" cx="46%" cy="38%" r="36%">
+      <stop offset="0%" stop-color="#F2DF9F" stop-opacity="0.95"/>
+      <stop offset="65%" stop-color="#ECC9B9" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#FBF8F1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="skyWash" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8FAEC2" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#4E748C" stop-opacity="0.82"/>
+    </linearGradient>
+  </defs>
+  <circle cx="232" cy="200" r="142" fill="url(#sunGlow)"/>
+  <circle cx="230" cy="196" r="56" fill="#C47557" opacity="0.86"/>
+  <path d="M126 306c-22 0-40-17-40-38 0-19 14-35 32-38 8-32 37-55 72-55 31 0 58 19 69 46 8-3 17-5 27-5 35 0 64 27 64 60 0 17-14 30-31 30H126z" fill="url(#skyWash)"/>
+  <path d="M98 358 Q256 340 414 358" stroke="#5A4E43" stroke-width="4" stroke-linecap="round" fill="none" opacity="0.55"/>
+</svg>

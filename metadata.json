@@ -1,6 +1,6 @@
 {
   "name": "Alder & Sky",
   "description": "An illustrated watercolor storybook weather almanac with live meteorological forecasts, hand-painted sky horizons, and quiet naturalist observations.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["geolocation"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
