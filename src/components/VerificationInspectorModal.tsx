@@ -154,9 +154,11 @@ export function VerificationInspectorModal({
               <p className="tabular-nums text-[var(--ink-walnut)]">
                 Hassasiyet:{' '}
                 {report.gpsSummary.accuracyMeters !== null
-                  ? `±${report.gpsSummary.accuracyMeters} m`
-                  : 'Şehir / arama koordinatı'}
-                {' · '}Ters kodlama: {report.gpsSummary.reverseGeocodeSource}
+                  ? `±${report.gpsSummary.accuracyMeters} m (Gerçek GPS)`
+                  : report.gpsSummary.locationSource === 'ip'
+                    ? 'Ağ / IP Konumu (Yaklaşık)'
+                    : 'Şehir / arama koordinatı'}
+                {' · '}Kaynak: {report.gpsSummary.reverseGeocodeSource}
               </p>
               <p className="text-[var(--ink-pencil)]">
                 Güvenli bağlam: {report.gpsSummary.isSecureContext ? 'Evet (HTTPS)' : 'Hayır'} ·

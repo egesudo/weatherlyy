@@ -29,6 +29,12 @@ import {
   resolveThemeMetaColor,
 } from '../paperThemeService';
 import { auditWeatherBundle } from '../weatherVerificationService';
+import {
+  buildIpSavedPlace,
+  parseGeoJsPayload,
+  parseIpWhoisPayload,
+  requestRealGpsPosition,
+} from '../geolocationService';
 
 function makeHourly(
   count: number,
@@ -751,5 +757,131 @@ test('UI/UX design token system, PWA standalone viewport, and hand-pen SVG suite
     );
   }
 });
+
+test('requestRealGpsPosition executes two-stage high-accuracy -> coarse fallback on timeout, and skips fallback on denied', async () => {
+  const stages: string[] = [];
+  let calls = 0;
+
+  const fallbackOutcome = await requestRealGpsPosition({
+    isEmbedded: false,
+    onStageChange: (stage) => stages.push(stage),
+    getCurrentPosition: (success, error, options) => {
+      calls += 1;
+      if (options.enableHighAccuracy) {
+        error({
+          code: 3,
+          message: 'Timeout expired',
+          PERMISSION_DENIED: 1,
+          POSITION_UNAVAILABLE: 2,
+          TIMEOUT: 3,
+        });
+      } else {
+        success({
+          coords: {
+            latitude: 41.0082,
+            longitude: 28.9784,
+            accuracy: 420,
+            altitude: null,
+            altitudeAccuracy: null,
+            heading: null,
+            speed: null,
+            toJSON: () => ({}),
+          },
+          timestamp: 1700000050000,
+          toJSON: () => ({}),
+        });
+      }
+    },
+  });
+
+  assert.equal(calls, 2);
+  assert.deepEqual(stages, ['high_accuracy', 'coarse_fallback']);
+  assert.equal(fallbackOutcome.status, 'granted');
+  if (fallbackOutcome.status === 'granted') {
+    assert.equal(fallbackOutcome.stage, 'coarse_fallback');
+    assert.equal(fallbackOutcome.fix.accuracyMeters, 420);
+    assert.equal(fallbackOutcome.fix.isCoarsePrecision, false);
+  }
+
+  // Permission denied on stage 1 must NOT trigger coarse fallback
+  const deniedStages: string[] = [];
+  let deniedCalls = 0;
+  const deniedOutcome = await requestRealGpsPosition({
+    isEmbedded: false,
+    onStageChange: (stage) => deniedStages.push(stage),
+    getCurrentPosition: (_success, error) => {
+      deniedCalls += 1;
+      error({
+        code: 1,
+        message: 'User denied Geolocation',
+        PERMISSION_DENIED: 1,
+        POSITION_UNAVAILABLE: 2,
+        TIMEOUT: 3,
+      });
+    },
+  });
+
+  assert.equal(deniedCalls, 1);
+  assert.deepEqual(deniedStages, ['high_accuracy']);
+  assert.equal(deniedOutcome.status, 'denied');
+});
+
+test('IP geolocation parsers validate payloads and buildIpSavedPlace never claims hardware GPS', () => {
+  const geoJsValid = parseGeoJsPayload({
+    latitude: '41.0151',
+    longitude: '28.9795',
+    city: 'Istanbul',
+    region: 'Istanbul',
+    country: 'Turkey',
+    timezone: 'Europe/Istanbul',
+  });
+  assert.ok(geoJsValid);
+  assert.equal(geoJsValid.provider, 'GeoJS');
+  assert.equal(geoJsValid.city, 'Istanbul');
+
+  assert.equal(parseGeoJsPayload({ latitude: '0', longitude: '0' }), null);
+  assert.equal(parseGeoJsPayload({ latitude: 'abc', longitude: '29' }), null);
+
+  const ipWhoisValid = parseIpWhoisPayload({
+    success: true,
+    latitude: 39.9334,
+    longitude: 32.8597,
+    city: 'Ankara',
+    region: 'Ankara',
+    country: 'Turkey',
+    timezone: { id: 'Europe/Istanbul' },
+  });
+  assert.ok(ipWhoisValid);
+  assert.equal(ipWhoisValid.provider, 'IPWhois');
+  assert.equal(ipWhoisValid.timezone, 'Europe/Istanbul');
+  assert.equal(parseIpWhoisPayload({ success: false, latitude: 39.9, longitude: 32.8 }), null);
+
+  const ipPlace = buildIpSavedPlace(ipWhoisValid);
+  assert.equal(ipPlace.isGeolocated, false);
+  assert.equal(ipPlace.locationSource, 'ip');
+  assert.equal(ipPlace.name, 'Ankara');
+});
+
+test('auditWeatherBundle preserves honest IP provenance when locationSource is ip', () => {
+  const nowMs = 1700000100000;
+  const bundle = makeBundle({ fetchedAt: nowMs - 30000, transferLatencyMs: 120 });
+  const report = auditWeatherBundle(bundle, [], {
+    geoState: 'denied',
+    isGeolocated: false,
+    locationSource: 'ip',
+    accuracyMeters: null,
+    gpsTimestampMs: null,
+    isSecureContext: true,
+    isEmbedded: false,
+    watchingGps: false,
+    isOffline: false,
+    nowMs,
+  });
+
+  assert.equal(report.gpsSummary.locationSource, 'ip');
+  assert.equal(report.gpsSummary.isGeolocated, false);
+  assert.equal(report.gpsSummary.accuracyMeters, null);
+});
+
 
 

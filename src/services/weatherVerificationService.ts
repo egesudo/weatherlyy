@@ -1,6 +1,7 @@
 import {
   DiscrepancyNotice,
   GeolocationStatusState,
+  LocationSourceKind,
   ModelObservation,
   PhysicalInvariantCheck,
   VerificationVerdict,
@@ -265,6 +266,7 @@ export async function fetchCrossModelObservations(
 export interface AuditContext {
   geoState: GeolocationStatusState;
   isGeolocated: boolean;
+  locationSource?: LocationSourceKind;
   accuracyMeters: number | null;
   gpsTimestampMs: number | null;
   isSecureContext: boolean;
@@ -621,6 +623,9 @@ export function auditWeatherBundle(
     summaryParts.push(`ΔT ${tempSpreadC.toFixed(1)}°C`);
   }
 
+  const resolvedLocationSource: LocationSourceKind =
+    context.locationSource ?? (context.isGeolocated ? 'gps' : 'search');
+
   return {
     checkedAtMs: nowMs,
     verdict,
@@ -633,12 +638,18 @@ export function auditWeatherBundle(
     gpsSummary: {
       geoState: context.geoState,
       isGeolocated: context.isGeolocated,
+      locationSource: resolvedLocationSource,
       accuracyMeters: context.accuracyMeters,
       timestampMs: context.gpsTimestampMs,
       isSecureContext: context.isSecureContext,
       isEmbedded: context.isEmbedded,
       watchingGps: context.watchingGps,
-      reverseGeocodeSource: context.isGeolocated ? 'BigDataCloud' : 'Open-Meteo Geocoding',
+      reverseGeocodeSource:
+        resolvedLocationSource === 'gps'
+          ? 'BigDataCloud'
+          : resolvedLocationSource === 'ip'
+            ? 'GeoJS / IPWhois (Yaklaşık Ağ Konumu)'
+            : 'Open-Meteo Geocoding',
     },
     models: allModels,
     tempSpreadC,

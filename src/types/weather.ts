@@ -20,6 +20,26 @@ export type GeolocationStatusState =
   | 'insecure_context'
   | 'embedded_blocked';
 
+export type LocationSourceKind = 'gps' | 'ip' | 'search';
+
+export type DeviceBrowserKind =
+  | 'ios_pwa'
+  | 'ios_safari'
+  | 'android_chrome'
+  | 'desktop_chrome'
+  | 'desktop_safari'
+  | 'other';
+
+export interface ApproximateIpLocation {
+  latitude: number;
+  longitude: number;
+  city: string;
+  region?: string;
+  country: string;
+  timezone?: string;
+  provider: 'GeoJS' | 'IPWhois';
+}
+
 export interface ValidatedGpsFix {
   latitude: number;
   longitude: number;
@@ -60,6 +80,7 @@ export interface SavedPlace {
   elevation?: number | null;
   timezone?: string;
   isGeolocated?: boolean;
+  locationSource?: LocationSourceKind;
   gpsAccuracyMeters?: number | null;
   gpsTimestampMs?: number | null;
 }
@@ -235,6 +256,7 @@ export interface WeatherVerificationReport {
   gpsSummary: {
     geoState: GeolocationStatusState;
     isGeolocated: boolean;
+    locationSource: LocationSourceKind;
     accuracyMeters: number | null;
     timestampMs: number | null;
     isSecureContext: boolean;

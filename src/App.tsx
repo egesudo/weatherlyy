@@ -6,6 +6,7 @@ import { DiagnosticLogDrawer } from './components/DiagnosticLogDrawer';
 import { FunctionalStateBanner } from './components/FunctionalStateBanner';
 import { HourlySkyArc } from './components/HourlySkyArc';
 import { IconDebugGrid } from './components/IconDebugGrid';
+import { LocationPermissionSheet } from './components/LocationPermissionSheet';
 import { MobileBottomNav, MobileSectionId } from './components/MobileBottomNav';
 import { PaperTextureLayer } from './components/PaperTextureLayer';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -17,11 +18,15 @@ import {
   BookmarkPenIcon,
   ClosePenIcon,
   LocatePenIcon,
+  PinPenIcon,
   RefreshPenIcon,
   SearchPenIcon,
 } from './components/WatercolorWeatherGlyph';
 import {
+  GpsStage,
   buildGpsSavedPlace,
+  buildIpSavedPlace,
+  fetchApproximateIpLocation,
   inspectGeolocationState,
   isEmbeddedIframe,
   isSecureLocationContext,
@@ -30,6 +35,7 @@ import {
   reverseGeocodeCoordinates,
   shouldAcceptWatchUpdate,
   startGpsWatch,
+  subscribeGeolocationPermissionChanges,
 } from './services/geolocationService';
 import {
   CACHE_FRESH_MS,
@@ -119,6 +125,10 @@ export default function App() {
   const [geoBannerDismissed, setGeoBannerDismissed] = useState<boolean>(false);
   const [gpsUpdatedNotice, setGpsUpdatedNotice] = useState<boolean>(false);
   const [locating, setLocating] = useState<boolean>(false);
+  const [gpsStage, setGpsStage] = useState<GpsStage | null>(null);
+  const [locatingIp, setLocatingIp] = useState<boolean>(false);
+  const [ipLocationError, setIpLocationError] = useState<string | null>(null);
+  const [permissionGuideOpen, setPermissionGuideOpen] = useState<boolean>(false);
   const [watchingGps, setWatchingGps] = useState<boolean>(false);
   const [activeGpsFix, setActiveGpsFix] = useState<ValidatedGpsFix | null>(null);
   const [lastWorkingPlace, setLastWorkingPlace] = useState<SavedPlace | null>(() =>
@@ -137,6 +147,11 @@ export default function App() {
   const gpsPipelineAbortRef = useRef<AbortController | null>(null);
   const lastAcceptedGpsFixRef = useRef<ValidatedGpsFix | null>(null);
   const forceGpsWeatherRefreshRef = useRef<boolean>(false);
+  const geoStateRef = useRef<GeolocationStatusState>(geoState);
+
+  useEffect(() => {
+    geoStateRef.current = geoState;
+  }, [geoState]);
 
   // Stale-while-revalidate weather loader with 12-minute TTL & AbortController
   const loadPlaceWeather = useCallback(
@@ -270,23 +285,55 @@ export default function App() {
       if (manual) {
         setGeoBannerDismissed(false);
         setGpsUpdatedNotice(false);
+        setIpLocationError(null);
       }
       setLocating(true);
+      setGpsStage('high_accuracy');
 
-      const outcome = await requestRealGpsPosition();
+      const outcome = await requestRealGpsPosition({
+        onStageChange: (stage) => setGpsStage(stage),
+      });
       setLocating(false);
+      setGpsStage(null);
 
       if (outcome.status === 'granted') {
+        setWatchingGps(true);
+        setPermissionGuideOpen(false);
         await applyValidatedGpsFix(outcome.fix, manual);
       } else {
         setGeoState(outcome.status);
         if (manual) {
           setGeoBannerDismissed(false);
+          if (outcome.status === 'denied' || outcome.status === 'embedded_blocked') {
+            setPermissionGuideOpen(true);
+          }
         }
       }
     },
     [applyValidatedGpsFix]
   );
+
+  const handleUseApproximateIpLocation = useCallback(async () => {
+    setLocatingIp(true);
+    setIpLocationError(null);
+    const approx = await fetchApproximateIpLocation();
+    setLocatingIp(false);
+
+    if (!approx) {
+      setIpLocationError(
+        'Yaklaşık ağ konumu şu anda alınamadı. İnternet bağlantınızı kontrol edebilir veya şehir arayabilirsiniz.'
+      );
+      return;
+    }
+
+    const ipPlace = buildIpSavedPlace(approx);
+    setWatchingGps(false);
+    setPermissionGuideOpen(false);
+    setGeoBannerDismissed(true);
+    setJustRefreshedAt(null);
+    forceGpsWeatherRefreshRef.current = true;
+    setActivePlace(ipPlace);
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => setClockTick((t) => t + 1), 30000);
@@ -302,8 +349,21 @@ export default function App() {
         void triggerLocationDetection(false);
       }
     });
+
+    const unsubscribe = subscribeGeolocationPermissionChanges((nextState) => {
+      if (!active) return;
+      const prevState = geoStateRef.current;
+      setGeoState(nextState);
+      if (nextState === 'granted' && prevState !== 'granted') {
+        setPermissionGuideOpen(false);
+        setGeoBannerDismissed(false);
+        void triggerLocationDetection(false);
+      }
+    });
+
     return () => {
       active = false;
+      unsubscribe();
     };
   }, [triggerLocationDetection]);
 
@@ -703,6 +763,10 @@ export default function App() {
           `GPS ±${activeGpsAccuracy} m${activeGpsAccuracy > 1000 ? ' (yaklaşık)' : ''}`
         );
       }
+    } else if (activePlace.locationSource === 'ip') {
+      parts.push('Ağ Konumu (Yaklaşık)');
+      const regionParts = [activePlace.admin1, activePlace.country].filter(Boolean).join(', ');
+      if (regionParts) parts.push(regionParts);
     } else {
       const regionParts = [activePlace.admin2, activePlace.admin1, activePlace.country]
         .filter(Boolean)
@@ -728,6 +792,10 @@ export default function App() {
       if (activeGpsAccuracy !== null) {
         parts.push(`±${activeGpsAccuracy} m`);
       }
+    } else if (activePlace.locationSource === 'ip') {
+      parts.push('Ağ Konumu (Yaklaşık)');
+      const shortRegion = activePlace.country || activePlace.admin1;
+      if (shortRegion) parts.push(shortRegion);
     } else {
       const shortRegion = activePlace.country || activePlace.admin1;
       if (shortRegion) parts.push(shortRegion);
@@ -757,6 +825,7 @@ export default function App() {
     return auditWeatherBundle(weather, secondaryModels, {
       geoState,
       isGeolocated: Boolean(activePlace?.isGeolocated),
+      locationSource: activePlace?.locationSource,
       accuracyMeters: activeGpsAccuracy,
       gpsTimestampMs: activeGpsTimestamp,
       isSecureContext: isSecureLocationContext(),
@@ -771,6 +840,7 @@ export default function App() {
     secondaryModels,
     geoState,
     activePlace?.isGeolocated,
+    activePlace?.locationSource,
     activeGpsAccuracy,
     activeGpsTimestamp,
     watchingGps,
@@ -809,6 +879,9 @@ export default function App() {
         geoState={geoState}
         geoBannerDismissed={geoBannerDismissed}
         locating={locating}
+        gpsStage={gpsStage}
+        locatingIp={locatingIp}
+        ipLocationError={ipLocationError}
         gpsUpdatedNotice={gpsUpdatedNotice}
         isActivePlaceGeolocated={Boolean(activePlace?.isGeolocated)}
         isOffline={isOffline}
@@ -819,6 +892,8 @@ export default function App() {
         previousPlaceName={canReturnToPrevious ? lastWorkingPlace?.name : null}
         onReturnToPrevious={canReturnToPrevious ? handleReturnToPrevious : undefined}
         onRequestLocation={() => void triggerLocationDetection(true)}
+        onOpenPermissionGuide={() => setPermissionGuideOpen(true)}
+        onUseApproximateIp={() => void handleUseApproximateIpLocation()}
         onOpenSearch={() => setSearchOpen(true)}
         onRetryFetch={handleManualRefresh}
         onDismissGeoBanner={() => setGeoBannerDismissed(true)}
@@ -843,7 +918,7 @@ export default function App() {
                 Gökyüzü Defteriniz Hazır
               </h1>
               <p className="mt-3 text-sm sm:text-base text-[var(--ink-walnut)] leading-relaxed">
-                Başlamak için cihazınızın konumunu paylaşın veya yukarıdaki çubuğa ilk şehrinizi ekleyin.
+                Başlamak için tek dokunuşla GPS izni verin, yaklaşık ağ konumuyla devam edin ya da ilk şehrinizi ekleyin.
               </p>
               <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
                 <button
@@ -853,12 +928,27 @@ export default function App() {
                   className="btn-almanac-primary"
                 >
                   <LocatePenIcon className="h-4 w-4 text-[var(--ink-sky)]" />
-                  <span>{locating ? 'Konum belirleniyor…' : 'Konumumu kullan'}</span>
+                  <span>
+                    {locating
+                      ? gpsStage === 'coarse_fallback'
+                        ? 'Ağ destekli GPS deneniyor…'
+                        : 'Konum belirleniyor…'
+                      : 'Konumumu Algıla ve İzin Ver'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleUseApproximateIpLocation()}
+                  disabled={locatingIp || locating}
+                  className="btn-almanac-secondary"
+                >
+                  <PinPenIcon className="h-4 w-4 text-[var(--ink-accent)]" />
+                  <span>{locatingIp ? 'Ağ konumu alınıyor…' : 'Yaklaşık Ağ Konumu'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setSearchOpen(true)}
-                  className="btn-almanac-secondary text-[var(--ink-accent)]"
+                  className="btn-almanac-ghost text-[var(--ink-accent)]"
                 >
                   <SearchPenIcon className="h-4 w-4" />
                   <span>+ Şehir ekle</span>
@@ -946,6 +1036,20 @@ export default function App() {
                           {watchingGps ? 'Takibi durdur' : 'Konum takibini başlat'}
                         </button>
                       )}
+                    </div>
+                  )}
+
+                  {!activePlace.isGeolocated && activePlace.locationSource === 'ip' && (
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-[var(--ink-pencil)]">
+                      <span>Yaklaşık ağ konumu</span>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => void triggerLocationDetection(true)}
+                        className="btn-almanac-ghost px-2 text-xs underline decoration-[var(--ink-sky)]/55 underline-offset-4"
+                      >
+                        Gerçek GPS&apos;i Başlat
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1068,6 +1172,21 @@ export default function App() {
                           {watchingGps ? 'Konum takibini durdur' : 'Konum takibini başlat'}
                         </button>
                       )}
+                    </div>
+                  )}
+
+                  {!activePlace.isGeolocated && activePlace.locationSource === 'ip' && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--ink-pencil)]">
+                      <span>
+                        Yaklaşık ağ (IP) konumu üzerinden Open-Meteo verisi · Gerçek GPS izni açıldığında otomatik güncellenir.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void triggerLocationDetection(true)}
+                        className="btn-almanac-ghost px-1.5 text-xs underline decoration-[var(--ink-sky)]/55 underline-offset-4"
+                      >
+                        Gerçek GPS&apos;i Başlat
+                      </button>
                     </div>
                   )}
 
@@ -1355,6 +1474,18 @@ export default function App() {
         verifying={verifyingModels || refreshing}
         onClose={() => setVerificationInspectorOpen(false)}
         onReverify={() => void handleReverify()}
+      />
+
+      <LocationPermissionSheet
+        isOpen={permissionGuideOpen}
+        geoState={geoState}
+        locating={locating}
+        locatingIp={locatingIp}
+        ipError={ipLocationError}
+        onClose={() => setPermissionGuideOpen(false)}
+        onRetryGps={() => void triggerLocationDetection(true)}
+        onUseApproximateIp={() => void handleUseApproximateIpLocation()}
+        onOpenSearch={() => setSearchOpen(true)}
       />
     </div>
   );

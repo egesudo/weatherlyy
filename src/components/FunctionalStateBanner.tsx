@@ -1,11 +1,20 @@
-import { GeolocationStatusState } from '../types/weather';
+import { GpsStage } from '../services/geolocationService';
 import { formatUpdatedTime } from '../services/weatherApi';
-import { ClosePenIcon, LocatePenIcon } from './WatercolorWeatherGlyph';
+import { GeolocationStatusState } from '../types/weather';
+import {
+  ClosePenIcon,
+  LocatePenIcon,
+  PinPenIcon,
+  SearchPenIcon,
+} from './WatercolorWeatherGlyph';
 
 interface FunctionalStateBannerProps {
   geoState: GeolocationStatusState;
   geoBannerDismissed: boolean;
   locating: boolean;
+  gpsStage: GpsStage | null;
+  locatingIp: boolean;
+  ipLocationError: string | null;
   gpsUpdatedNotice: boolean;
   isActivePlaceGeolocated: boolean;
   isOffline: boolean;
@@ -16,6 +25,8 @@ interface FunctionalStateBannerProps {
   previousPlaceName?: string | null;
   onReturnToPrevious?: () => void;
   onRequestLocation: () => void;
+  onOpenPermissionGuide: () => void;
+  onUseApproximateIp: () => void;
   onOpenSearch: () => void;
   onRetryFetch: () => void;
   onDismissGeoBanner: () => void;
@@ -26,6 +37,9 @@ export function FunctionalStateBanner({
   geoState,
   geoBannerDismissed,
   locating,
+  gpsStage,
+  locatingIp,
+  ipLocationError,
   gpsUpdatedNotice,
   isActivePlaceGeolocated,
   isOffline,
@@ -36,6 +50,8 @@ export function FunctionalStateBanner({
   previousPlaceName,
   onReturnToPrevious,
   onRequestLocation,
+  onOpenPermissionGuide,
+  onUseApproximateIp,
   onOpenSearch,
   onRetryFetch,
   onDismissGeoBanner,
@@ -50,6 +66,8 @@ export function FunctionalStateBanner({
 
   if (
     !locating &&
+    !locatingIp &&
+    !ipLocationError &&
     !gpsUpdatedNotice &&
     !showGeoPromptBanner &&
     !isOffline &&
@@ -60,66 +78,90 @@ export function FunctionalStateBanner({
   }
 
   const renderGeoMessage = (): {
+    title: string;
     text: string;
     canRetryGps: boolean;
+    showGuideButton: boolean;
     showOpenStandalone: boolean;
+    showIpFallback: boolean;
     toneBg: string;
     toneText: string;
   } | null => {
     switch (geoState) {
       case 'not_requested':
         return {
-          text: 'Hava durumunu bulunduğunuz konuma göre gösterebilmemiz için konum iznine ihtiyacımız var.',
+          title: 'Konum İzni ve GPS Algılama',
+          text: 'Bulunduğunuz bölgeye ait canlı hava durumu verilerini doğrudan GPS koordinatlarınızla çekebilmek için tek dokunuşla konum izni verebilirsiniz.',
           canRetryGps: true,
+          showGuideButton: false,
           showOpenStandalone: false,
+          showIpFallback: true,
           toneBg: 'bg-[var(--banner-sky)]',
           toneText: 'text-[var(--ink-umber)]',
         };
       case 'denied':
         return {
-          text: 'Konum izni reddedildi. Tarayıcı ayarlarından izin verebilir veya şehir arayabilirsiniz.',
+          title: 'Konum İzni Tarayıcı Tarafından Engelli',
+          text: 'Tarayıcı güvenlik kuralları gereği reddedilen izni site tek başına açamaz; aşağıdaki rehberle izni açabilir veya yaklaşık ağ konumuyla devam edebilirsiniz.',
           canRetryGps: true,
+          showGuideButton: true,
           showOpenStandalone: false,
+          showIpFallback: true,
           toneBg: 'bg-[var(--banner-warn)]',
           toneText: 'text-[var(--ink-umber)]',
         };
       case 'timeout':
         return {
-          text: 'Konum bilgisi alınırken zaman aşımı oluştu. Tekrar deneyebilir veya şehir arayabilirsiniz.',
+          title: 'GPS Sinyali Zaman Aşımına Uğradı',
+          text: 'Yüksek doğruluklu ve ağ destekli GPS yanıt veremedi. Açık alanda tekrar deneyebilir veya yaklaşık ağ konumunu kullanabilirsiniz.',
           canRetryGps: true,
+          showGuideButton: true,
           showOpenStandalone: false,
+          showIpFallback: true,
           toneBg: 'bg-[var(--banner-warn)]',
           toneText: 'text-[var(--ink-umber)]',
         };
       case 'unavailable':
         return {
-          text: 'Konumunuz şu anda belirlenemedi. Şehir arayarak devam edebilirsiniz.',
+          title: 'Cihaz Konumu Şu Anda Alınamıyor',
+          text: 'Cihaz GPS servisi geçici olarak konum bildiremedi. Tekrar deneyebilir, yaklaşık ağ konumunu kullanabilir veya şehir arayabilirsiniz.',
           canRetryGps: true,
+          showGuideButton: true,
           showOpenStandalone: false,
+          showIpFallback: true,
           toneBg: 'bg-[var(--banner-warn)]',
           toneText: 'text-[var(--ink-umber)]',
         };
       case 'unsupported':
         return {
-          text: 'Bu tarayıcı cihaz konum servisini desteklemiyor. Şehir arayabilirsiniz.',
+          title: 'Tarayıcı GPS Desteği Bulunamadı',
+          text: 'Bu tarayıcı cihaz konum servisini desteklemiyor. Yaklaşık ağ konumuyla veya şehir arayarak devam edebilirsiniz.',
           canRetryGps: false,
+          showGuideButton: false,
           showOpenStandalone: false,
+          showIpFallback: true,
           toneBg: 'bg-[var(--banner-warn)]',
           toneText: 'text-[var(--ink-umber)]',
         };
       case 'insecure_context':
         return {
-          text: 'Konum erişimi için uygulamanın HTTPS veya localhost üzerinden açılması gerekir.',
+          title: 'Güvenli Bağlantı (HTTPS) Gerekli',
+          text: 'Konum erişimi için uygulamanın HTTPS veya localhost üzerinden açılması gerekir. Yaklaşık ağ konumuyla devam edebilirsiniz.',
           canRetryGps: false,
+          showGuideButton: false,
           showOpenStandalone: true,
+          showIpFallback: true,
           toneBg: 'bg-[var(--banner-err)]',
           toneText: 'text-[var(--ink-umber)]',
         };
       case 'embedded_blocked':
         return {
-          text: 'Gömülü önizleme konum erişimini engelliyor olabilir. Doğrudan sekmede açabilir veya şehir arayabilirsiniz.',
+          title: 'Gömülü Önizleme Konumu Engelliyor',
+          text: 'Bu sayfa gömülü çerçeve içinde açıldığı için konum engelleniyor olabilir. Doğrudan sekmede açabilir veya yaklaşık ağ konumuyla devam edebilirsiniz.',
           canRetryGps: true,
+          showGuideButton: true,
           showOpenStandalone: true,
+          showIpFallback: true,
           toneBg: 'bg-[var(--banner-err)]',
           toneText: 'text-[var(--ink-umber)]',
         };
@@ -140,7 +182,37 @@ export function FunctionalStateBanner({
           className="flex items-center gap-2.5 rounded-[var(--radius-card)] bg-[var(--banner-sky)] px-4 py-2.5 text-sm text-[var(--ink-umber)]"
         >
           <LocatePenIcon className="h-4 w-4 text-[var(--ink-sky)] shrink-0" />
-          <span>Konumunuz belirleniyor…</span>
+          <span>
+            {gpsStage === 'coarse_fallback'
+              ? 'Yüksek doğruluklu GPS yanıt vermedi; Wi-Fi ve ağ destekli konum belirleniyor…'
+              : 'Konumunuz GPS ile belirleniyor…'}
+          </span>
+        </div>
+      )}
+
+      {locatingIp && !locating && (
+        <div
+          role="status"
+          className="flex items-center gap-2.5 rounded-[var(--radius-card)] bg-[var(--banner-sky)] px-4 py-2.5 text-sm text-[var(--ink-umber)]"
+        >
+          <PinPenIcon className="h-4 w-4 text-[var(--ink-accent)] shrink-0" />
+          <span>Yaklaşık ağ (IP) konumu belirleniyor…</span>
+        </div>
+      )}
+
+      {ipLocationError && !locatingIp && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-card)] bg-[var(--banner-warn)] px-4 py-2 text-sm text-[var(--ink-umber)]"
+        >
+          <span className="min-w-0 leading-snug">{ipLocationError}</span>
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            className="btn-almanac-ghost text-xs text-[var(--ink-umber)] underline decoration-[var(--rule-pencil)] underline-offset-4"
+          >
+            Şehir ara
+          </button>
         </div>
       )}
 
@@ -270,44 +342,87 @@ export function FunctionalStateBanner({
       {geoInfo && (
         <div
           role="status"
-          className={`flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-card)] px-4 py-1.5 text-sm ${geoInfo.toneBg} ${geoInfo.toneText}`}
+          className={`rounded-[var(--radius-card)] border border-[var(--rule-pencil)]/75 px-4 py-3 text-sm ${geoInfo.toneBg} ${geoInfo.toneText}`}
         >
-          <span className="min-w-0 leading-snug">{geoInfo.text}</span>
-          <div className="flex flex-wrap items-center gap-1 shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 flex items-start gap-2.5">
+              <LocatePenIcon className="h-4 w-4 text-[var(--ink-sky)] shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="font-medium text-[var(--ink-umber)] leading-snug">
+                  {geoInfo.title}
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed text-[var(--ink-walnut)]">
+                  {geoInfo.text}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onDismissGeoBanner}
+              aria-label="Konum bildirimini kapat"
+              className="btn-almanac-icon text-[var(--ink-pencil)] shrink-0 -mr-1.5 -mt-1.5"
+            >
+              <ClosePenIcon className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
             {geoInfo.canRetryGps && (
               <button
                 type="button"
                 onClick={onRequestLocation}
-                className="btn-almanac-ghost text-xs text-[var(--ink-umber)] underline decoration-[var(--ink-sky)]/70 underline-offset-4"
+                disabled={locating}
+                className="btn-almanac-primary min-h-[44px] px-3.5 py-1.5 text-xs"
               >
-                {geoState === 'not_requested' ? 'Konumumu kullan' : 'Tekrar dene'}
+                <LocatePenIcon className="h-3.5 w-3.5 text-[var(--ink-sky)]" />
+                <span>
+                  {geoState === 'not_requested'
+                    ? 'Konumumu Algıla ve İzin Ver'
+                    : 'Tekrar İzin Dene'}
+                </span>
               </button>
             )}
+
+            {geoInfo.showGuideButton && (
+              <button
+                type="button"
+                onClick={onOpenPermissionGuide}
+                className="btn-almanac-secondary min-h-[44px] px-3 py-1.5 text-xs"
+              >
+                <span>Nasıl İzin Verilir?</span>
+              </button>
+            )}
+
             {geoInfo.showOpenStandalone && (
               <a
                 href={topUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="btn-almanac-ghost text-xs underline decoration-[var(--ink-sky)]/60 underline-offset-4"
+                className="btn-almanac-secondary min-h-[38px] px-3 py-1.5 text-xs"
               >
-                Doğrudan sekmede aç
+                <span>Doğrudan sekmede aç</span>
               </a>
             )}
-            <span aria-hidden="true" className="text-[var(--rule-pencil)]">·</span>
+
+            {geoInfo.showIpFallback && (
+              <button
+                type="button"
+                onClick={onUseApproximateIp}
+                disabled={locatingIp || locating}
+                className="btn-almanac-ghost min-h-[38px] px-2.5 text-xs text-[var(--ink-umber)] underline decoration-[var(--ink-accent)]/60 underline-offset-4"
+              >
+                <PinPenIcon className="h-3.5 w-3.5 text-[var(--ink-accent)]" />
+                <span>Yaklaşık Ağ Konumu</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onOpenSearch}
-              className="btn-almanac-ghost text-xs text-[var(--ink-umber)] underline decoration-[var(--rule-pencil)] underline-offset-4"
+              className="btn-almanac-ghost min-h-[38px] px-2.5 text-xs text-[var(--ink-walnut)] underline decoration-[var(--rule-pencil)] underline-offset-4"
             >
-              Şehir ara
-            </button>
-            <button
-              type="button"
-              onClick={onDismissGeoBanner}
-              aria-label="Konum bildirimini kapat"
-              className="btn-almanac-icon text-[var(--ink-pencil)]"
-            >
-              <ClosePenIcon className="h-3.5 w-3.5" />
+              <SearchPenIcon className="h-3.5 w-3.5" />
+              <span>Şehir ara</span>
             </button>
           </div>
         </div>
