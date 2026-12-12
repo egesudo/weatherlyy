@@ -11,7 +11,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [
           'icon.svg',
           'apple-touch-icon.png',
@@ -65,6 +65,10 @@ export default defineConfig(() => {
             },
             {
               urlPattern: /^https:\/\/api\.bigdatacloud\.net\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /^https:\/\/wttr\.in\/.*/i,
               handler: 'NetworkOnly',
             },
           ],

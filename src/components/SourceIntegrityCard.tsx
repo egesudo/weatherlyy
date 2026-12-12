@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { TemperatureUnit, WeatherVerificationReport } from '../types/weather';
 import { RefreshPenIcon } from './WatercolorWeatherGlyph';
 
@@ -9,7 +10,7 @@ interface SourceIntegrityCardProps {
   onReverify: () => void;
 }
 
-export function SourceIntegrityCard({
+export const SourceIntegrityCard = memo(function SourceIntegrityCard({
   report,
   unit,
   verifying,
@@ -116,4 +117,4 @@ export function SourceIntegrityCard({
       </div>
     </div>
   );
-}
+});

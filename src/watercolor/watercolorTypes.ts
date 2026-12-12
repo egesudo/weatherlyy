@@ -169,3 +169,70 @@ export function quantizeSceneCacheKey(scene: SceneState, extra = ''): string {
   const moonBucket = scene.moonIlluminationPct < 3 ? -1 : Math.round(scene.moonPhase * 16);
   return `${extra}:c${cloudBucket}:p${scene.precipType}${precipBucket}:d${scene.isDay ? 1 : 0}:s${sunBucket}:m${moonBucket}:w${windBucket}:t${scene.tempTint}:${scene.paperTone}:${scene.weatherCode}`;
 }
+
+export function quantizeSunBucket(sunElevation: number): 0 | 1 | 2 | 3 {
+  if (!Number.isFinite(sunElevation)) return 3;
+  if (sunElevation <= -0.18) return 0;
+  if (sunElevation <= 0.02) return 1;
+  if (sunElevation <= 0.26) return 2;
+  return 3;
+}
+
+export function quantizeMoonBucket(moonPhase: number): number {
+  const normalized = (((Number.isFinite(moonPhase) ? moonPhase : 0) % 1) + 1) % 1;
+  return Math.min(7, Math.floor(normalized * 8));
+}
+
+export function iconDrawsMoon(condition: WatercolorCondition, isDay: boolean): boolean {
+  return (
+    !isDay &&
+    (condition === 'clear' || condition === 'mainlyClear' || condition === 'partlyCloudy')
+  );
+}
+
+/**
+ * Coarse cache key for forecast & detail icons: 4 solar levels, ignores wind/tempTint/raw weatherCode,
+ * and includes an 8-level moon bucket ONLY for night conditions that draw a moon.
+ */
+export function iconCacheKey(
+  condition: WatercolorCondition,
+  isDay: boolean,
+  paperTone: TimeOfDayTone,
+  sunBucket: number,
+  size: number,
+  moonBucket = 0
+): string {
+  const clampedSun = Math.max(0, Math.min(3, Math.round(sunBucket)));
+  const sz = Math.round(size);
+  const base = `icon3x:${condition}:d${isDay ? 1 : 0}:${paperTone}:s${clampedSun}:sz${sz}`;
+  if (iconDrawsMoon(condition, isDay)) {
+    const clampedMoon = Math.max(0, Math.min(7, Math.round(moonBucket)));
+    return `${base}:m${clampedMoon}`;
+  }
+  return base;
+}
+
+export function detailIconCacheKey(
+  symbol: DetailSymbolType,
+  paperTone: TimeOfDayTone,
+  size: number
+): string {
+  const defaultDay = paperTone !== 'night';
+  const defaultSunBucket = paperTone === 'night' ? 0 : paperTone === 'twilight' ? 1 : 3;
+  switch (symbol) {
+    case 'precip':
+      return iconCacheKey('lightRain', defaultDay, paperTone, defaultSunBucket, size);
+    case 'wind':
+      return iconCacheKey('windy', defaultDay, paperTone, defaultSunBucket, size);
+    case 'uv':
+      return iconCacheKey('clear', true, paperTone, 3, size);
+    case 'sunrise':
+      return iconCacheKey('sunrise', true, paperTone, 2, size);
+    case 'sunset':
+      return iconCacheKey('sunset', false, paperTone, 1, size);
+    case 'humidity':
+    case 'aqi':
+    default:
+      return `${iconCacheKey('overcast', defaultDay, paperTone, defaultSunBucket, size)}:detail-${symbol}`;
+  }
+}

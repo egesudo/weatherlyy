@@ -1,4 +1,5 @@
 import {
+  ActionGuidance,
   CurrentWeather,
   DailyForecast,
   HourlyPoint,
@@ -112,6 +113,7 @@ export interface WeatherInsightsReport {
   scene: SceneState;
   watercolorCondition: WatercolorCondition;
   adviceSentence: string;
+  actionGuidance: ActionGuidance;
   temperature: TemperatureAnalysis;
   precipitation: PrecipitationAnalysis;
   wind: WindAnalysis;
@@ -866,6 +868,94 @@ export function analyzeUv(today: DailyForecast | undefined, isDay: boolean): UvA
   };
 }
 
+export function buildActionGuidance(
+  bundle: WeatherBundle,
+  temp: TemperatureAnalysis,
+  precip: PrecipitationAnalysis,
+  wind: WindAnalysis,
+  uv: UvAnalysis,
+  unit: TemperatureUnit
+): ActionGuidance {
+  const placeName = bundle.place.name?.trim() || 'Bölgeniz';
+  const feelsC = temp.apparentCelsius ?? temp.currentCelsius;
+  const isSnowNowOrSoon =
+    Boolean(precip.rainyPeriod?.isSnow) || isSnowWeatherCode(bundle.current.weatherCode);
+
+  let clothingTip: string;
+  if (isSnowNowOrSoon || feelsC <= 4) {
+    clothingTip = 'Kalın kaban, bere ve soğuğa dayanıklı katmanlı giyim önerilir.';
+  } else if (feelsC <= 12) {
+    clothingTip = 'Ceket veya kalın hırka uygun; akşam saatlerinde hava daha da serinleyebilir.';
+  } else if (feelsC <= 19) {
+    clothingTip = 'İnce katmanlı giyim veya hafif bir dış katman gün boyu konfor sağlar.';
+  } else if (feelsC <= 26) {
+    clothingTip = 'Hafif ve nefes alan kıyafetler dışarıda rahatlık sağlar.';
+  } else {
+    clothingTip = 'İnce, açık renkli ve terletmeyen kıyafetler ile bol su tüketimi önerilir.';
+  }
+
+  if (temp.upcomingShift?.direction === 'drop') {
+    const daypartLabel =
+      temp.upcomingShift.daypart.charAt(0).toUpperCase() + temp.upcomingShift.daypart.slice(1);
+    clothingTip += ` ${daypartLabel} ${convertTemp(temp.upcomingShift.targetCelsius, unit)}° civarına düşüşe karşı ek katman alın.`;
+  } else if (
+    temp.dailyRangeCelsius !== null &&
+    temp.dailyRangeCelsius >= WEATHER_THRESHOLDS.tempDailyWideSwingCelsius
+  ) {
+    clothingTip += ` Gün içi ${Math.round(temp.dailyRangeCelsius)}° sıcaklık farkına göre katmanlı giyinin.`;
+  }
+
+  let precipitationTip: string;
+  if (isThunderstormCode(bundle.current.weatherCode)) {
+    precipitationTip =
+      'Gök gürültülü sağanak nedeniyle açık alan planlarını erteleyin ve kapalı alanda kalın.';
+  } else if (isSnowNowOrSoon) {
+    precipitationTip =
+      'Kar ve kaygan zemin riskine karşı su geçirmez, tabanı tutucu ayakkabı tercih edin.';
+  } else if (precip.isCurrentlyWet) {
+    precipitationTip =
+      'Şu an yağış görülüyor; dışarı çıkarken şemsiye veya su geçirmez yağmurluk alın.';
+  } else if (precip.rainyPeriod) {
+    const daypartLabel =
+      precip.rainyPeriod.daypart.charAt(0).toUpperCase() + precip.rainyPeriod.daypart.slice(1);
+    const prob = precip.rainyPeriod.peakProbPct ?? 50;
+    precipitationTip = `${daypartLabel} %${Math.round(prob)} yağış olasılığına karşı yanınızda şemsiye bulundurun.`;
+  } else {
+    precipitationTip =
+      'Önümüzdeki saatlerde belirgin yağış beklenmiyor; şemsiye ihtiyacı düşük.';
+  }
+
+  let windOutdoorTip: string;
+  if (wind.tier === 'strong') {
+    windOutdoorTip =
+      wind.warningMessage ??
+      'Kuvvetli rüzgar bekleniyor; açık alanlarda ve ağaç altlarında dikkatli olun.';
+  } else if (wind.tier === 'windy') {
+    windOutdoorTip = `Rüzgar zaman zaman sert esebilir (${formatSpeed(wind.gustsKmh ?? wind.speedKmh, unit)}); rüzgar kesen dış katman önerilir.`;
+  } else if (uv.uvMax !== null && uv.uvMax >= WEATHER_THRESHOLDS.uvHighMin && bundle.current.isDay) {
+    windOutdoorTip = `Rüzgar hafif seyrederken UV (${Math.round(uv.uvMax)}) yüksek; güneş gözlüğü ve güneş kremi kullanın.`;
+  } else if (bundle.current.weatherCode === 45 || bundle.current.weatherCode === 48) {
+    windOutdoorTip = 'Sis görüş mesafesini azaltıyor; yürüyüş ve trafikte ekstra dikkatli olun.';
+  } else {
+    windOutdoorTip =
+      'Rüzgar hafif seyrediyor; yürüyüş ve açık hava planları için koşullar elverişli.';
+  }
+
+  const leadCue =
+    isThunderstormCode(bundle.current.weatherCode) || precip.isCurrentlyWet || precip.rainyPeriod
+      ? precipitationTip
+      : wind.tier === 'strong' || wind.tier === 'windy'
+        ? windOutdoorTip
+        : clothingTip;
+
+  return {
+    clothingTip,
+    precipitationTip,
+    windOutdoorTip,
+    locationActionSummary: `${placeName} için aksiyon özeti: ${leadCue}`,
+  };
+}
+
 export function analyzeWeather(
   bundle: WeatherBundle,
   unit: TemperatureUnit
@@ -1063,11 +1153,14 @@ export function analyzeWeather(
     }
   }
 
+  const actionGuidance = buildActionGuidance(bundle, temperature, precipitation, wind, uv, unit);
+
   return {
     conditionTitle,
     scene,
     watercolorCondition,
     adviceSentence,
+    actionGuidance,
     temperature,
     precipitation,
     wind,
@@ -1075,4 +1168,165 @@ export function analyzeWeather(
     primaryInsight: rankedInsights[0],
     rankedInsights,
   };
+}
+
+export interface BestDryWindowMatch {
+  startIndex: number;
+  endIndex: number;
+  startHHMM: string;
+  endHHMM: string;
+  lengthHours: number;
+  daylightHours: number;
+  avgApparentCelsius: number;
+}
+
+/**
+ * Pure timezone-safe HH:MM extractor from ISO timestamp string (never uses Date/local TZ).
+ */
+export function extractTimeHHMM(timeIso: string): string {
+  const tIndex = timeIso.indexOf('T');
+  if (tIndex !== -1 && timeIso.length >= tIndex + 6) {
+    const slice = timeIso.slice(tIndex + 1, tIndex + 6);
+    if (/^\d{2}:\d{2}$/.test(slice)) {
+      return slice;
+    }
+  }
+  const match = timeIso.match(/(\d{2}:\d{2})/);
+  return match ? match[1] : '00:00';
+}
+
+function addOneHourToHHMM(hhmm: string): string {
+  const [hStr, mStr] = hhmm.split(':');
+  const h = Number(hStr);
+  const nextH = Number.isFinite(h) ? (h + 1) % 24 : 1;
+  return `${String(nextH).padStart(2, '0')}:${mStr || '00'}`;
+}
+
+export function isDryComfortableHour(pt: HourlyPoint): boolean {
+  if (
+    pt.precipitationProbability === null ||
+    pt.precipitationProbability > WEATHER_THRESHOLDS.precipDryCeilingPct
+  ) {
+    return false;
+  }
+  if ((pt.precipitation ?? 0) > 0.1) {
+    return false;
+  }
+  if (pt.windSpeed === null || pt.windSpeed >= 28) {
+    return false;
+  }
+  if (
+    pt.apparentTemperature === null ||
+    pt.apparentTemperature < WEATHER_THRESHOLDS.mildOutdoorMinCelsius ||
+    pt.apparentTemperature > WEATHER_THRESHOLDS.mildOutdoorMaxCelsius
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function findBestDryWindow(
+  hourly: readonly HourlyPoint[]
+): BestDryWindowMatch | null {
+  const windowHours = hourly.slice(0, 12);
+  if (windowHours.length < 2) return null;
+
+  const runs: BestDryWindowMatch[] = [];
+  let runStart: number | null = null;
+
+  const flushRun = (endIdx: number) => {
+    if (runStart === null) return;
+    const len = endIdx - runStart + 1;
+    if (len >= 2) {
+      let dayHours = 0;
+      let feelsSum = 0;
+      for (let i = runStart; i <= endIdx; i++) {
+        if (windowHours[i].isDay) dayHours += 1;
+        feelsSum += windowHours[i].apparentTemperature ?? 18;
+      }
+      const startHHMM = extractTimeHHMM(windowHours[runStart].timeIso);
+      const endHHMM = addOneHourToHHMM(extractTimeHHMM(windowHours[endIdx].timeIso));
+      runs.push({
+        startIndex: runStart,
+        endIndex: endIdx,
+        startHHMM,
+        endHHMM,
+        lengthHours: len,
+        daylightHours: dayHours,
+        avgApparentCelsius: feelsSum / len,
+      });
+    }
+    runStart = null;
+  };
+
+  for (let i = 0; i < windowHours.length; i++) {
+    if (isDryComfortableHour(windowHours[i])) {
+      if (runStart === null) runStart = i;
+    } else {
+      flushRun(i - 1);
+    }
+  }
+  flushRun(windowHours.length - 1);
+
+  if (runs.length === 0) return null;
+
+  runs.sort((a, b) => {
+    const aHasDay = a.daylightHours > 0 ? 1 : 0;
+    const bHasDay = b.daylightHours > 0 ? 1 : 0;
+    if (bHasDay !== aHasDay) return bHasDay - aHasDay;
+    if (b.lengthHours !== a.lengthHours) return b.lengthHours - a.lengthHours;
+    if (b.daylightHours !== a.daylightHours) return b.daylightHours - a.daylightHours;
+    return a.startIndex - b.startIndex;
+  });
+
+  return runs[0];
+}
+
+/**
+ * Produces a concise (<= ~80 char) Turkish best-dry-window line over the next 12 hours,
+ * purely from ISO strings (TZ-independent).
+ */
+export function buildBestWindow(
+  hourly: readonly HourlyPoint[],
+  unit: TemperatureUnit = 'C'
+): string | null {
+  void unit;
+  const windowHours = hourly.slice(0, 12);
+  if (windowHours.length === 0) return null;
+
+  const best = findBestDryWindow(windowHours);
+  if (best) {
+    const clothingHint =
+      best.avgApparentCelsius < 15
+        ? 'hafif ceket'
+        : best.avgApparentCelsius < 20
+          ? 'ince katman'
+          : 'hafif giysi';
+    return `En iyi kuru pencere ${best.startHHMM}–${best.endHHMM} · ${clothingHint}`;
+  }
+
+  let driest = windowHours[0];
+  let driestScore = driest.precipitationProbability ?? 101;
+  let driestMm = driest.precipitation ?? 999;
+
+  for (let i = 1; i < windowHours.length; i++) {
+    const candidate = windowHours[i];
+    const prob = candidate.precipitationProbability ?? 101;
+    const mm = candidate.precipitation ?? 999;
+    const betterProb = prob < driestScore;
+    const tiedProbLessMm = prob === driestScore && mm < driestMm;
+    const tiedDaylight =
+      prob === driestScore && mm === driestMm && candidate.isDay && !driest.isDay;
+    if (betterProb || tiedProbLessMm || tiedDaylight) {
+      driest = candidate;
+      driestScore = prob;
+      driestMm = mm;
+    }
+  }
+
+  const hhmm = extractTimeHHMM(driest.timeIso);
+  if (driest.precipitationProbability !== null) {
+    return `Önümüzdeki 12 saatte kuru pencere yok; en az yağışlı saat ${hhmm} (%${Math.round(driest.precipitationProbability)})`;
+  }
+  return `Önümüzdeki 12 saatte kuru pencere yok; en uygun saat ${hhmm}`;
 }

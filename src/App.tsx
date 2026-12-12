@@ -1,17 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlmanacHeader } from './components/AlmanacHeader';
+import { ArtErrorBoundary } from './components/ArtErrorBoundary';
 import { AtmosphericNotes } from './components/AtmosphericNotes';
-import { CitySearchOverlay } from './components/CitySearchOverlay';
-import { DiagnosticLogDrawer } from './components/DiagnosticLogDrawer';
 import { FunctionalStateBanner } from './components/FunctionalStateBanner';
 import { HourlySkyArc } from './components/HourlySkyArc';
-import { IconDebugGrid } from './components/IconDebugGrid';
-import { LocationPermissionSheet } from './components/LocationPermissionSheet';
+import { HeroConditionSubtitle, HeroReadout } from './components/HeroReadout';
 import { MobileBottomNav, MobileSectionId } from './components/MobileBottomNav';
 import { PaperTextureLayer } from './components/PaperTextureLayer';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { ScrubThemeAndDebugDriver } from './components/ScrubThemeAndDebugDriver';
 import { SevenDayLedger } from './components/SevenDayLedger';
-import { VerificationInspectorModal } from './components/VerificationInspectorModal';
+import { UpdateNotice } from './components/UpdateNotice';
 import { WatercolorHeroIllustration } from './components/WatercolorCanvasWidgets';
 import { WatercolorSkyStage } from './components/WatercolorSkyStage';
 import {
@@ -22,6 +21,10 @@ import {
   RefreshPenIcon,
   SearchPenIcon,
 } from './components/WatercolorWeatherGlyph';
+import { FLAGS } from './config/flags';
+import { scrubStore } from './state/scrubStore';
+import { buildHourlyScenes, incrementAppRender } from './watercolor/scrubScene';
+import { mapSceneToCondition } from './watercolor/watercolorTypes';
 import {
   GpsStage,
   buildGpsSavedPlace,
@@ -40,6 +43,7 @@ import {
 import {
   CACHE_FRESH_MS,
   convertTemp,
+  fetchAirQualitySummary,
   fetchSavedPlacesSnapshots,
   fetchWeatherForPlace,
   formatCoordinates,
@@ -48,9 +52,11 @@ import {
   formatUpdatedTime,
   getAtmosphereTheme,
   isCacheFresh,
+  isWeatherDataOlderThanStaleLimit,
   loadActivePlaceId,
   loadSavedPlaces,
   loadUnitPreference,
+  patchCachedWeatherAirQuality,
   persistActivePlaceId,
   persistSavedPlaces,
   persistUnitPreference,
@@ -63,6 +69,10 @@ import {
   resolveEffectiveSurfaceTone,
   resolveThemeMetaColor,
 } from './services/paperThemeService';
+import {
+  clearSkyThemeVars,
+  createThemeController,
+} from './services/skyThemeService';
 import {
   auditWeatherBundle,
   fetchCrossModelObservations,
@@ -93,7 +103,54 @@ const FALLBACK_SCENE: SceneState = {
   weatherCode: 1,
 };
 
+const loadIconDebugGrid = () =>
+  import('./components/IconDebugGrid').then((m) => ({ default: m.IconDebugGrid }));
+const loadSkyThemeDebugGrid = () =>
+  import('./components/SkyThemeDebugGrid').then((m) => ({ default: m.SkyThemeDebugGrid }));
+const loadAmbientDebugView = () =>
+  import('./components/AmbientDebugView').then((m) => ({ default: m.AmbientDebugView }));
+const loadCitySearchOverlay = () =>
+  import('./components/CitySearchOverlay').then((m) => ({
+    default: m.CitySearchOverlay,
+  }));
+const loadVerificationInspectorModal = () =>
+  import('./components/VerificationInspectorModal').then((m) => ({
+    default: m.VerificationInspectorModal,
+  }));
+const loadLocationPermissionSheet = () =>
+  import('./components/LocationPermissionSheet').then((m) => ({
+    default: m.LocationPermissionSheet,
+  }));
+
+const LazyIconDebugGrid = lazy(loadIconDebugGrid);
+const LazySkyThemeDebugGrid = lazy(loadSkyThemeDebugGrid);
+const LazyAmbientDebugView = lazy(loadAmbientDebugView);
+const LazyCitySearchOverlay = lazy(loadCitySearchOverlay);
+const LazyVerificationInspectorModal = lazy(loadVerificationInspectorModal);
+const LazyLocationPermissionSheet = lazy(loadLocationPermissionSheet);
+
+const DevPerfOverlay = import.meta.env.DEV
+  ? lazy(() =>
+      import('./components/PerfOverlay').then((m) => ({ default: m.PerfOverlay }))
+    )
+  : null;
+const DevA11yAuditOverlay = import.meta.env.DEV
+  ? lazy(() =>
+      import('./components/A11yAuditOverlay').then((m) => ({
+        default: m.A11yAuditOverlay,
+      }))
+    )
+  : null;
+const DevSoakDebugRunner = import.meta.env.DEV
+  ? lazy(() =>
+      import('./components/SoakDebugRunner').then((m) => ({
+        default: m.SoakDebugRunner,
+      }))
+    )
+  : null;
+
 export default function App() {
+  incrementAppRender();
   const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>(() => loadSavedPlaces());
   const [activePlace, setActivePlace] = useState<SavedPlace | null>(() => {
     const initialList = loadSavedPlaces();
@@ -141,12 +198,21 @@ export default function App() {
   const [secondaryModels, setSecondaryModels] = useState<ModelObservation[]>([]);
   const [verifyingModels, setVerifyingModels] = useState<boolean>(false);
   const [verificationInspectorOpen, setVerificationInspectorOpen] = useState<boolean>(false);
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  const [liveAnnouncement, setLiveAnnouncement] = useState<string>('');
+  const [soakSceneOverride, setSoakSceneOverride] = useState<SceneState | null>(null);
   const [activeMobileSection, setActiveMobileSection] = useState<MobileSectionId>('now');
+  const [locationDispatchSeq, setLocationDispatchSeq] = useState<number>(0);
   const refreshAbortRef = useRef<AbortController | null>(null);
   const verificationAbortRef = useRef<AbortController | null>(null);
   const gpsPipelineAbortRef = useRef<AbortController | null>(null);
   const lastAcceptedGpsFixRef = useRef<ValidatedGpsFix | null>(null);
   const forceGpsWeatherRefreshRef = useRef<boolean>(false);
+  const lastAnnouncedFetchedAtRef = useRef<number | null>(weather?.fetchedAt ?? null);
+  const unitRef = useRef<TemperatureUnit>(unit);
+  unitRef.current = unit;
+  const activePlaceRef = useRef<SavedPlace | null>(activePlace);
+  activePlaceRef.current = activePlace;
   const geoStateRef = useRef<GeolocationStatusState>(geoState);
 
   useEffect(() => {
@@ -223,7 +289,7 @@ export default function App() {
           logDiagnostic(
             'weather',
             'error',
-            'Open-Meteo hava verisi alınamadı.',
+            'Hava durumu verileri hiçbir kaynaktan alınamadı.',
             err instanceof Error ? err.message : undefined
           );
           if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -232,7 +298,7 @@ export default function App() {
             setApiError(
               place.isGeolocated
                 ? 'Konumunuz belirlendi ancak hava durumu verilerine şu anda ulaşılamıyor.'
-                : 'Open-Meteo hava durumu servisine şu an ulaşılamıyor.'
+                : 'Hava durumu servislerine şu an ulaşılamıyor.'
             );
           }
           if (cached) {
@@ -249,7 +315,7 @@ export default function App() {
     []
   );
 
-  // GPS-to-Weather Pipeline: validated GPS -> reverse geocoding -> exact-coord Open-Meteo
+  // GPS-to-Weather Pipeline: immediate coordinate weather load + parallel reverse geocoding
   const applyValidatedGpsFix = useCallback(
     async (fix: ValidatedGpsFix, notifySuccess: boolean) => {
       gpsPipelineAbortRef.current?.abort();
@@ -261,21 +327,55 @@ export default function App() {
       setActiveGpsFix(fix);
       lastAcceptedGpsFixRef.current = fix;
 
+      const immediatePlace = buildGpsSavedPlace(fix, null);
+      forceGpsWeatherRefreshRef.current = true;
+      setJustRefreshedAt(null);
+      setActivePlace(immediatePlace);
+      setLocationDispatchSeq((s) => s + 1);
+      if (notifySuccess) {
+        setGpsUpdatedNotice(true);
+      }
+
       const resolved = await reverseGeocodeCoordinates(
         fix.latitude,
         fix.longitude,
         fix.isCoarsePrecision,
         controller.signal
       );
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !resolved) return;
 
-      const gpsPlace = buildGpsSavedPlace(fix, resolved);
-      forceGpsWeatherRefreshRef.current = true;
-      setJustRefreshedAt(null);
-      setActivePlace(gpsPlace);
-      if (notifySuccess) {
-        setGpsUpdatedNotice(true);
-      }
+      const namedPlace = buildGpsSavedPlace(fix, resolved);
+      setActivePlace((prev) => {
+        if (
+          !prev ||
+          !prev.isGeolocated ||
+          Math.abs(prev.latitude - fix.latitude) > 0.0001 ||
+          Math.abs(prev.longitude - fix.longitude) > 0.0001
+        ) {
+          return prev;
+        }
+        return namedPlace;
+      });
+      setWeather((prev) => {
+        if (
+          !prev ||
+          !prev.place.isGeolocated ||
+          Math.abs(prev.requestedLatitude - fix.latitude) > 0.0001 ||
+          Math.abs(prev.requestedLongitude - fix.longitude) > 0.0001
+        ) {
+          return prev;
+        }
+        const updated: WeatherBundle = {
+          ...prev,
+          place: {
+            ...namedPlace,
+            elevation: prev.elevation ?? namedPlace.elevation,
+            timezone: prev.timezone || namedPlace.timezone,
+          },
+        };
+        writeCachedWeather(updated);
+        return updated;
+      });
     },
     []
   );
@@ -333,6 +433,7 @@ export default function App() {
     setJustRefreshedAt(null);
     forceGpsWeatherRefreshRef.current = true;
     setActivePlace(ipPlace);
+    setLocationDispatchSeq((s) => s + 1);
   }, []);
 
   useEffect(() => {
@@ -411,12 +512,17 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [gpsUpdatedNotice]);
 
+  const activePlaceFetchKey = activePlace
+    ? `${activePlace.id}:${activePlace.latitude.toFixed(5)}:${activePlace.longitude.toFixed(5)}:${locationDispatchSeq}`
+    : null;
+
   useEffect(() => {
-    if (!activePlace) return;
+    const place = activePlaceRef.current;
+    if (!activePlaceFetchKey || !place) return;
     const controller = new AbortController();
-    void loadPlaceWeather(activePlace, { signal: controller.signal });
+    void loadPlaceWeather(place, { signal: controller.signal });
     return () => controller.abort();
-  }, [activePlace, loadPlaceWeather]);
+  }, [activePlaceFetchKey, loadPlaceWeather]);
 
   // Background weather refresh every 12 minutes & when returning to foreground
   useEffect(() => {
@@ -472,13 +578,13 @@ export default function App() {
     return () => controller.abort();
   }, [savedPlaces, isOffline]);
 
-  const handleManualRefresh = () => {
+  const handleManualRefresh = useCallback(() => {
     if (!activePlace) return;
     refreshAbortRef.current?.abort();
     const controller = new AbortController();
     refreshAbortRef.current = controller;
     void loadPlaceWeather(activePlace, { manualRefresh: true, signal: controller.signal });
-  };
+  }, [activePlace, loadPlaceWeather]);
 
   // Automatic cross-model verification against ECMWF IFS & DWD ICON when weather loads
   useEffect(() => {
@@ -517,6 +623,44 @@ export default function App() {
     };
   }, [weather?.place.latitude, weather?.place.longitude, weather?.fetchedAt]);
 
+  // Non-blocking background Air Quality (EAQI / PM2.5 / PM10) fetch after primary forecast renders
+  useEffect(() => {
+    if (!weather || weather.airQuality !== null || isOffline) return;
+
+    const controller = new AbortController();
+    const targetPlaceId = weather.place.id;
+    const targetFetchedAt = weather.fetchedAt;
+
+    fetchAirQualitySummary(weather.place.latitude, weather.place.longitude, controller.signal)
+      .then((aqi) => {
+        if (controller.signal.aborted || !aqi) return;
+        patchCachedWeatherAirQuality(targetPlaceId, targetFetchedAt, aqi);
+        setWeather((prev) => {
+          if (!prev || prev.place.id !== targetPlaceId || prev.fetchedAt !== targetFetchedAt) {
+            return prev;
+          }
+          return {
+            ...prev,
+            airQuality: aqi,
+          };
+        });
+      })
+      .catch((err) => {
+        if ((err as Error).name !== 'AbortError') {
+          // AQI remains null gracefully when secondary endpoint is unavailable
+        }
+      });
+
+    return () => controller.abort();
+  }, [
+    weather?.place.id,
+    weather?.place.latitude,
+    weather?.place.longitude,
+    weather?.fetchedAt,
+    weather?.airQuality,
+    isOffline,
+  ]);
+
   const handleReverify = useCallback(async () => {
     if (!activePlace) return;
     refreshAbortRef.current?.abort();
@@ -548,61 +692,83 @@ export default function App() {
     }
   }, [activePlace, loadPlaceWeather]);
 
-  const handleSelectPlace = (place: SavedPlace) => {
-    setJustRefreshedAt(null);
-    setGpsUpdatedNotice(false);
-    if (!place.isGeolocated) {
-      setWatchingGps(false);
-    }
-    setActivePlace(place);
-    if (savedPlaces.some((p) => p.id === place.id)) {
-      persistActivePlaceId(place.id);
-    }
-  };
+  const handleSelectPlace = useCallback(
+    (place: SavedPlace) => {
+      setJustRefreshedAt(null);
+      setGpsUpdatedNotice(false);
+      if (!place.isGeolocated) {
+        setWatchingGps(false);
+      }
+      setActivePlace(place);
+      if (savedPlaces.some((p) => p.id === place.id)) {
+        persistActivePlaceId(place.id);
+      }
+    },
+    [savedPlaces]
+  );
 
   const canReturnToPrevious = Boolean(
     lastWorkingPlace && activePlace && lastWorkingPlace.id !== activePlace.id
   );
-  const handleReturnToPrevious = () => {
+  const handleReturnToPrevious = useCallback(() => {
     if (lastWorkingPlace && activePlace && lastWorkingPlace.id !== activePlace.id) {
       handleSelectPlace(lastWorkingPlace);
     }
-  };
+  }, [lastWorkingPlace, activePlace, handleSelectPlace]);
 
-  const handleToggleSavePlace = (place: SavedPlace) => {
-    const exists = savedPlaces.some(
-      (p) =>
-        p.id === place.id ||
-        (Math.abs(p.latitude - place.latitude) < 0.05 &&
-          Math.abs(p.longitude - place.longitude) < 0.05)
-    );
-    let next: SavedPlace[];
-    if (exists) {
-      next = savedPlaces.filter(
+  const handleToggleSavePlace = useCallback(
+    (place: SavedPlace) => {
+      const exists = savedPlaces.some(
         (p) =>
-          p.id !== place.id &&
-          !(
-            Math.abs(p.latitude - place.latitude) < 0.05 &&
-            Math.abs(p.longitude - place.longitude) < 0.05
-          )
+          p.id === place.id ||
+          (Math.abs(p.latitude - place.latitude) < 0.05 &&
+            Math.abs(p.longitude - place.longitude) < 0.05)
       );
-      if (activePlace && activePlace.id === place.id && !activePlace.isGeolocated) {
-        setActivePlace(next[0] ?? null);
+      let next: SavedPlace[];
+      if (exists) {
+        next = savedPlaces.filter(
+          (p) =>
+            p.id !== place.id &&
+            !(
+              Math.abs(p.latitude - place.latitude) < 0.05 &&
+              Math.abs(p.longitude - place.longitude) < 0.05
+            )
+        );
+        if (activePlace && activePlace.id === place.id && !activePlace.isGeolocated) {
+          setActivePlace(next[0] ?? null);
+        }
+      } else {
+        next = [place, ...savedPlaces].slice(0, 6);
       }
-    } else {
-      next = [place, ...savedPlaces].slice(0, 6);
-    }
-    setSavedPlaces(next);
-    persistSavedPlaces(next);
-  };
+      setSavedPlaces(next);
+      persistSavedPlaces(next);
+    },
+    [savedPlaces, activePlace]
+  );
 
-  const handleToggleUnit = () => {
+  const handleToggleUnit = useCallback(() => {
     setUnit((prev) => {
       const next: TemperatureUnit = prev === 'C' ? 'F' : 'C';
       persistUnitPreference(next);
       return next;
     });
-  };
+  }, []);
+
+  const handleLocateMe = useCallback(() => {
+    void triggerLocationDetection(true);
+  }, [triggerLocationDetection]);
+
+  const handleOpenSearch = useCallback(() => {
+    setSearchOpen(true);
+  }, []);
+
+  const handleOpenInspector = useCallback(() => {
+    setVerificationInspectorOpen(true);
+  }, []);
+
+  const handleReverifyAction = useCallback(() => {
+    void handleReverify();
+  }, [handleReverify]);
 
   const isCurrentSaved = activePlace
     ? savedPlaces.some(
@@ -628,13 +794,81 @@ export default function App() {
   }, [weather, unit]);
 
   const scene = insights?.scene ?? FALLBACK_SCENE;
+  const sceneCondition = useMemo(() => mapSceneToCondition(scene), [scene]);
   const heroConditionLabel = insights?.conditionTitle ?? currentSky?.label ?? theme.conditionTitle;
+
+  const scenesByHour = useMemo(
+    () =>
+      FLAGS.scrubV2 && weather
+        ? buildHourlyScenes(
+            weather.hourly,
+            weather.place.latitude,
+            weather.place.longitude,
+            weather.utcOffsetSeconds
+          )
+        : [],
+    [weather]
+  );
+
+  const effectiveScene =
+    import.meta.env.DEV && soakSceneOverride ? soakSceneOverride : scene;
+  const effectiveCondition = useMemo(
+    () => mapSceneToCondition(effectiveScene),
+    [effectiveScene]
+  );
+
+  // Idle prefetch lazy drawers/modals/overlays after first meaningful paint
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const prefetchLazyViews = () => {
+      void loadCitySearchOverlay();
+      void loadVerificationInspectorModal();
+      void loadLocationPermissionSheet();
+    };
+    const win = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(prefetchLazyViews, { timeout: 4500 });
+      return () => win.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(prefetchLazyViews, 2200);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  // Screen-reader live announcement throttled strictly to once per completed weather refresh
+  useEffect(() => {
+    if (!weather) return;
+    if (lastAnnouncedFetchedAtRef.current === weather.fetchedAt) return;
+    lastAnnouncedFetchedAtRef.current = weather.fetchedAt;
+    const tempDisplay = convertTemp(weather.current.temperature, unitRef.current);
+    const skyLabel = describeSky(weather).label.toLocaleLowerCase('tr-TR');
+    setLiveAnnouncement(`Hava durumu güncellendi: ${tempDisplay}°, ${skyLabel}`);
+  }, [weather]);
+
+  const scrubContextKey = weather
+    ? `${weather.place.id}:${weather.fetchedAt}`
+    : activePlace
+      ? `${activePlace.id}:none`
+      : null;
+
+  useEffect(() => {
+    if (!FLAGS.scrubV2) return;
+    scrubStore.syncContext(scrubContextKey);
+  }, [scrubContextKey]);
 
   const [paperTheme, setPaperTheme] = useState<PaperThemeId>(() => loadPaperTheme());
   const surfaceTone = useMemo(
     () => resolveEffectiveSurfaceTone(paperTheme, scene.paperTone),
     [paperTheme, scene.paperTone]
   );
+  const skyThemeControllerRef = useRef<ReturnType<typeof createThemeController> | null>(null);
+  if (!skyThemeControllerRef.current) {
+    skyThemeControllerRef.current = createThemeController();
+  }
+  const hasInlineSkyVarsRef = useRef<boolean>(false);
+  const lastThemeContextKeyRef = useRef<string | null>(null);
 
   const handleChangePaperTheme = useCallback((nextTheme: PaperThemeId) => {
     setPaperTheme(nextTheme);
@@ -646,52 +880,121 @@ export default function App() {
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('debug') === 'icons'
   );
+  const [debugSky, setDebugSky] = useState<boolean>(
+    () =>
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('debug') === 'sky'
+  );
+  const [debugAmbient, setDebugAmbient] = useState<boolean>(
+    () =>
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('debug') === 'ambient'
+  );
 
   useEffect(() => {
     const onPopState = () => {
-      const next =
-        typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).get('debug') === 'icons';
-      setDebugIcons(next);
+      const mode =
+        typeof window !== 'undefined'
+          ? new URLSearchParams(window.location.search).get('debug')
+          : null;
+      setDebugIcons(mode === 'icons');
+      setDebugSky(mode === 'sky');
+      setDebugAmbient(mode === 'ambient');
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const openDebugIcons = useCallback(() => {
-    if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      url.searchParams.set('debug', 'icons');
-      window.history.pushState({ debug: 'icons' }, '', url.toString());
-      window.scrollTo({ top: 0, behavior: 'auto' });
-    }
-    setDebugIcons(true);
-  }, []);
-
-  const closeDebugIcons = useCallback(() => {
+  const closeDebugView = useCallback(() => {
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       url.searchParams.delete('debug');
+      url.searchParams.delete('c');
+      url.searchParams.delete('night');
+      url.searchParams.delete('level');
       window.history.pushState({}, '', url.toString());
       window.scrollTo({ top: 0, behavior: 'auto' });
     }
     setDebugIcons(false);
+    setDebugSky(false);
+    setDebugAmbient(false);
   }, []);
 
-  // Apply atmospheric paper theme, contrast tone, and PWA theme-color across the document root
+  // Apply atmospheric paper theme, contrast tone, SkyTheme OKLab vars (behind FLAGS.themeV2), and PWA theme-color in one batched effect
   useEffect(() => {
-    if (debugIcons) return;
-    document.documentElement.dataset.paperTheme = paperTheme;
-    document.documentElement.dataset.paperTone = surfaceTone;
+    if (debugIcons || debugSky || debugAmbient) return;
+    const root = document.documentElement;
     const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', resolveThemeMetaColor(paperTheme, surfaceTone));
+    const controller = skyThemeControllerRef.current!;
+
+    if (!FLAGS.themeV2 || paperTheme !== 'auto') {
+      controller.reset();
+      const hadInlineVars = hasInlineSkyVarsRef.current;
+      if (!hadInlineVars) {
+        root.dataset.paperTheme = paperTheme;
+        root.dataset.paperTone = surfaceTone;
+        if (metaTheme) {
+          metaTheme.setAttribute('content', resolveThemeMetaColor(paperTheme, surfaceTone));
+        }
+        return;
+      }
+
+      const rafId = window.requestAnimationFrame(() => {
+        root.dataset.paperTheme = paperTheme;
+        root.dataset.paperTone = surfaceTone;
+        clearSkyThemeVars(root);
+        hasInlineSkyVarsRef.current = false;
+        if (metaTheme) {
+          metaTheme.setAttribute('content', resolveThemeMetaColor(paperTheme, surfaceTone));
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
     }
-  }, [paperTheme, surfaceTone, debugIcons]);
+
+    if (FLAGS.scrubV2 && scrubStore.getSnapshot().mode !== 'idle') {
+      return;
+    }
+
+    const themeContextKey = `${activePlace?.id ?? 'none'}:${weather?.fetchedAt ?? 0}`;
+    if (lastThemeContextKeyRef.current !== themeContextKey) {
+      lastThemeContextKeyRef.current = themeContextKey;
+      controller.reset();
+    }
+
+    const nextTheme = controller.update(scene, sceneCondition);
+    if (!nextTheme) {
+      root.dataset.paperTheme = paperTheme;
+      root.dataset.paperTone = surfaceTone;
+      return;
+    }
+
+    const rafId = window.requestAnimationFrame(() => {
+      root.dataset.paperTheme = paperTheme;
+      root.dataset.paperTone = surfaceTone;
+      for (const [prop, value] of Object.entries(nextTheme.vars)) {
+        root.style.setProperty(prop, value);
+      }
+      hasInlineSkyVarsRef.current = true;
+      if (metaTheme) {
+        metaTheme.setAttribute('content', nextTheme.vars['--paper-ivory']);
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    paperTheme,
+    surfaceTone,
+    scene.sunElevation,
+    sceneCondition,
+    activePlace?.id,
+    weather?.fetchedAt,
+    debugIcons,
+    debugSky,
+    debugAmbient,
+  ]);
 
   // Mobile scroll-spy across primary weather sections
   useEffect(() => {
-    if (!weather || debugIcons || typeof IntersectionObserver === 'undefined') return;
+    if (!weather || debugIcons || debugSky || debugAmbient || typeof IntersectionObserver === 'undefined') return;
     const sectionIds: MobileSectionId[] = ['now', 'hourly', 'daily', 'details'];
     const elements = sectionIds
       .map((id) => document.getElementById(`section-${id}`))
@@ -717,7 +1020,7 @@ export default function App() {
 
     elements.forEach((el) => observer.observe(el));
     return () => observer.disconnect();
-  }, [weather, debugIcons]);
+  }, [weather, debugIcons, debugSky, debugAmbient]);
 
   const handleSelectMobileSection = useCallback((sectionId: MobileSectionId) => {
     setActiveMobileSection(sectionId);
@@ -750,6 +1053,16 @@ export default function App() {
   const isStaleData = Boolean(
     weather && (isCachedData || Date.now() - weather.fetchedAt >= CACHE_FRESH_MS)
   );
+  const isVeryStaleData = useMemo(() => {
+    void clockTick;
+    return Boolean(weather && isWeatherDataOlderThanStaleLimit(weather.fetchedAt));
+  }, [weather, clockTick]);
+
+  useEffect(() => {
+    if (FLAGS.scrubV2 && isVeryStaleData) {
+      scrubStore.clear();
+    }
+  }, [isVeryStaleData]);
 
   const activeElevation = weather?.elevation ?? activePlace?.elevation ?? null;
   const locationMetaLine = useMemo(() => {
@@ -849,15 +1162,43 @@ export default function App() {
   ]);
 
   if (debugIcons) {
-    return <IconDebugGrid onExit={closeDebugIcons} />;
+    return (
+      <Suspense fallback={null}>
+        <LazyIconDebugGrid onExit={closeDebugView} />
+      </Suspense>
+    );
+  }
+
+  if (debugSky) {
+    return (
+      <Suspense fallback={null}>
+        <LazySkyThemeDebugGrid onExit={closeDebugView} />
+      </Suspense>
+    );
+  }
+
+  if (debugAmbient) {
+    return (
+      <Suspense fallback={null}>
+        <LazyAmbientDebugView onExit={closeDebugView} />
+      </Suspense>
+    );
   }
 
   return (
     <div
       id="top"
-      className="relative min-h-screen bg-[var(--paper-ivory)] text-[var(--ink-umber)] transition-colors duration-500"
+      className="relative min-h-screen bg-[var(--paper-ivory)] text-[var(--ink-umber)] sky-surface-transition"
     >
-      <PaperTextureLayer paperTone={surfaceTone} paperTheme={paperTheme} />
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {liveAnnouncement}
+      </div>
+
+      <PaperTextureLayer
+        paperTone={surfaceTone}
+        paperTheme={paperTheme}
+        condition={sceneCondition}
+      />
 
       <AlmanacHeader
         savedPlaces={savedPlaces}
@@ -866,13 +1207,14 @@ export default function App() {
         unit={unit}
         locating={locating}
         paperTheme={paperTheme}
-        locationTone={scene.paperTone}
+        locationTone={effectiveScene.paperTone}
         onSelectPlace={handleSelectPlace}
         onRemovePlace={handleToggleSavePlace}
-        onLocateMe={() => void triggerLocationDetection(true)}
-        onOpenSearch={() => setSearchOpen(true)}
+        onLocateMe={handleLocateMe}
+        onOpenSearch={handleOpenSearch}
         onToggleUnit={handleToggleUnit}
         onChangePaperTheme={handleChangePaperTheme}
+        onPaletteOpenChange={setPaletteOpen}
       />
 
       <FunctionalStateBanner
@@ -901,7 +1243,12 @@ export default function App() {
       />
 
       <main className="relative z-10 pb-8">
-        <WatercolorSkyStage scene={scene} />
+        <WatercolorSkyStage
+          scene={effectiveScene}
+          hourly={weather?.hourly}
+          paperTone={surfaceTone}
+          scenesByHour={FLAGS.scrubV2 ? scenesByHour : undefined}
+        />
 
         <div className="mx-auto max-w-5xl px-4 sm:px-8 -mt-3 md:-mt-8 relative z-20">
           {/* Empty Initial Welcome State (before user picks a city or grants GPS) */}
@@ -1004,19 +1351,12 @@ export default function App() {
                   </div>
 
                   {weather && (
-                    <div className="flex flex-wrap items-center justify-center gap-1.5 text-sm">
-                      <p className="font-medium text-[var(--ink-sky)]">
-                        {heroConditionLabel}
-                      </p>
-                      {(isOffline || isStaleData) && (
-                        <>
-                          <span aria-hidden="true" className="text-[var(--ink-pencil)]">·</span>
-                          <span className="text-xs font-medium text-[var(--ink-accent)]">
-                            güncel değil
-                          </span>
-                        </>
-                      )}
-                    </div>
+                    <HeroConditionSubtitle
+                      weather={weather}
+                      liveLabel={heroConditionLabel}
+                      isOffline={isOffline}
+                      isStaleData={isStaleData}
+                    />
                   )}
 
                   {activePlace.isGeolocated && (
@@ -1056,43 +1396,25 @@ export default function App() {
 
                 {weather ? (
                   <div className="mt-2 flex flex-col items-center text-center">
-                    <div className="flex items-center justify-center gap-3">
-                      <WatercolorHeroIllustration
-                        scene={scene}
-                        conditionLabel={heroConditionLabel}
-                        width={116}
-                        height={90}
-                        className="shrink-0"
-                      />
+                    <HeroReadout
+                      variant="mobile"
+                      weather={weather}
+                      todayForecast={todayForecast}
+                      liveLabel={heroConditionLabel}
+                      unit={unit}
+                      illustration={
+                        <WatercolorHeroIllustration
+                          scene={effectiveScene}
+                          conditionLabel={heroConditionLabel}
+                          width={116}
+                          height={90}
+                          className="shrink-0"
+                          scenesByHour={FLAGS.scrubV2 ? scenesByHour : undefined}
+                        />
+                      }
+                    />
 
-                      <div className="flex items-baseline justify-center gap-1.5">
-                        <span className="font-editorial text-[4.25rem] leading-[0.88] tracking-tight tabular-nums text-[var(--ink-umber)]">
-                          {convertTemp(weather.current.temperature, unit)}°
-                        </span>
-                        <span className="font-editorial text-xl text-[var(--ink-pencil)]">
-                          {unit}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 text-sm text-[var(--ink-walnut)]">
-                      {weather.current.apparentTemperature !== null && (
-                        <span className="tabular-nums">
-                          Hissedilen {convertTemp(weather.current.apparentTemperature, unit)}°
-                        </span>
-                      )}
-                      {weather.current.apparentTemperature !== null && todayForecast && (
-                        <span aria-hidden="true" className="text-[var(--ink-pencil)]">·</span>
-                      )}
-                      {todayForecast && (
-                        <span className="tabular-nums">
-                          En düşük {convertTemp(todayForecast.tempMin, unit)}° · En yüksek{' '}
-                          {convertTemp(todayForecast.tempMax, unit)}°
-                        </span>
-                      )}
-                    </div>
-
-                    {insights && (
+                    {!isVeryStaleData && insights && (
                       <p
                         aria-live="polite"
                         className="mt-3 font-editorial italic text-[17px] leading-snug text-[var(--ink-umber)] max-w-[36ch]"
@@ -1190,7 +1512,7 @@ export default function App() {
                     </div>
                   )}
 
-                  {insights && (
+                  {!isVeryStaleData && insights && (
                     <p
                       aria-live="polite"
                       className="mt-3 font-editorial italic text-xl leading-relaxed text-[var(--ink-umber)] max-w-prose"
@@ -1203,43 +1525,19 @@ export default function App() {
                 {weather ? (
                   <div className="flex flex-row items-center gap-5 justify-end">
                     <WatercolorHeroIllustration
-                      scene={scene}
+                      scene={effectiveScene}
                       conditionLabel={heroConditionLabel}
                       width={148}
                       height={114}
+                      scenesByHour={FLAGS.scrubV2 ? scenesByHour : undefined}
                     />
-                    <div>
-                      <div className="flex items-baseline gap-2">
-                        <span className="font-editorial text-[5.5rem] lg:text-[6.25rem] leading-[0.9] tracking-tight tabular-nums text-[var(--ink-umber)]">
-                          {convertTemp(weather.current.temperature, unit)}°
-                        </span>
-                        <span className="font-editorial text-2xl text-[var(--ink-pencil)]">
-                          {unit}
-                        </span>
-                      </div>
-                      <div className="mt-2 flex flex-wrap items-center gap-x-2.5 text-sm text-[var(--ink-walnut)]">
-                        <span className="font-medium text-[var(--ink-umber)]">
-                          {heroConditionLabel}
-                        </span>
-                        {weather.current.apparentTemperature !== null && (
-                          <>
-                            <span aria-hidden="true" className="text-[var(--ink-pencil)]">·</span>
-                            <span className="tabular-nums">
-                              Hissedilen {convertTemp(weather.current.apparentTemperature, unit)}°
-                            </span>
-                          </>
-                        )}
-                        {todayForecast && (
-                          <>
-                            <span aria-hidden="true" className="text-[var(--ink-pencil)]">·</span>
-                            <span className="tabular-nums">
-                              En düşük {convertTemp(todayForecast.tempMin, unit)}° · En yüksek{' '}
-                              {convertTemp(todayForecast.tempMax, unit)}°
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
+                    <HeroReadout
+                      variant="desktop"
+                      weather={weather}
+                      todayForecast={todayForecast}
+                      liveLabel={heroConditionLabel}
+                      unit={unit}
+                    />
                   </div>
                 ) : loading ? (
                   <div aria-busy="true" className="flex items-center gap-5 py-4">
@@ -1363,6 +1661,11 @@ export default function App() {
                 paperTone={surfaceTone}
                 precipitationBannerCue={insights?.precipitation.hourlyBannerCue}
                 currentSky={currentSky ?? undefined}
+                latitude={weather.place.latitude}
+                longitude={weather.place.longitude}
+                utcOffsetSeconds={weather.utcOffsetSeconds}
+                scenesByHour={FLAGS.scrubV2 ? scenesByHour : undefined}
+                hideTimeRelativeCues={isVeryStaleData}
               />
               <div className="pencil-rule" />
               <SevenDayLedger
@@ -1388,8 +1691,8 @@ export default function App() {
                 gpsTimestampMs={activeGpsTimestamp}
                 verificationReport={verificationReport}
                 verifying={verifyingModels || refreshing}
-                onOpenInspector={() => setVerificationInspectorOpen(true)}
-                onReverify={() => void handleReverify()}
+                onOpenInspector={handleOpenInspector}
+                onReverify={handleReverifyAction}
               />
             </>
           )}
@@ -1421,72 +1724,116 @@ export default function App() {
               </button>
             )}
             <PWAInstallButton variant="footer" />
-            <button
-              type="button"
-              onClick={openDebugIcons}
-              className="btn-almanac-ghost px-2 text-xs text-[var(--ink-walnut)]"
-            >
-              <span className="underline decoration-[var(--rule-pencil)] underline-offset-4">
-                Simge &amp; renk ızgarası (?debug=icons)
-              </span>
-            </button>
           </div>
 
-          <span>
-            Open-Meteo tahmin verileri · {savedPlaces.length} kayıtlı yer
-          </span>
+          <span>{savedPlaces.length} kayıtlı yer</span>
         </div>
-
-        <DiagnosticLogDrawer
-          geoState={geoState}
-          gpsFix={activeGpsFix}
-          watchingGps={watchingGps}
-          weather={weather}
-          isStale={isStaleData}
-          onOpenIconDebug={openDebugIcons}
-        />
       </footer>
 
       <MobileBottomNav
         activeSection={activeMobileSection}
-        visible={Boolean(weather && !debugIcons)}
+        visible={Boolean(weather && !debugIcons && !debugSky && !debugAmbient)}
         onSelectSection={handleSelectMobileSection}
       />
 
-      <CitySearchOverlay
-        isOpen={searchOpen}
-        isOffline={isOffline}
-        savedPlaces={savedPlaces}
-        savedTemps={savedTemps}
-        activePlaceId={activePlace?.id ?? null}
-        unit={unit}
-        onClose={() => setSearchOpen(false)}
-        onSelectPlace={handleSelectPlace}
-        onToggleSavePlace={handleToggleSavePlace}
+      <UpdateNotice
+        suppressed={
+          searchOpen ||
+          verificationInspectorOpen ||
+          permissionGuideOpen ||
+          paletteOpen ||
+          debugIcons ||
+          debugSky ||
+          debugAmbient
+        }
       />
 
-      <VerificationInspectorModal
-        isOpen={verificationInspectorOpen}
-        place={activePlace}
-        weather={weather}
-        report={verificationReport}
-        unit={unit}
-        verifying={verifyingModels || refreshing}
-        onClose={() => setVerificationInspectorOpen(false)}
-        onReverify={() => void handleReverify()}
-      />
+      {searchOpen && (
+        <Suspense fallback={null}>
+          <LazyCitySearchOverlay
+            isOpen={searchOpen}
+            isOffline={isOffline}
+            savedPlaces={savedPlaces}
+            savedTemps={savedTemps}
+            activePlaceId={activePlace?.id ?? null}
+            unit={unit}
+            onClose={() => setSearchOpen(false)}
+            onSelectPlace={handleSelectPlace}
+            onToggleSavePlace={handleToggleSavePlace}
+          />
+        </Suspense>
+      )}
 
-      <LocationPermissionSheet
-        isOpen={permissionGuideOpen}
-        geoState={geoState}
-        locating={locating}
-        locatingIp={locatingIp}
-        ipError={ipLocationError}
-        onClose={() => setPermissionGuideOpen(false)}
-        onRetryGps={() => void triggerLocationDetection(true)}
-        onUseApproximateIp={() => void handleUseApproximateIpLocation()}
-        onOpenSearch={() => setSearchOpen(true)}
-      />
+      {verificationInspectorOpen && (
+        <Suspense fallback={null}>
+          <LazyVerificationInspectorModal
+            isOpen={verificationInspectorOpen}
+            place={activePlace}
+            weather={weather}
+            report={verificationReport}
+            unit={unit}
+            verifying={verifyingModels || refreshing}
+            onClose={() => setVerificationInspectorOpen(false)}
+            onReverify={() => void handleReverify()}
+          />
+        </Suspense>
+      )}
+
+      {permissionGuideOpen && (
+        <Suspense fallback={null}>
+          <LazyLocationPermissionSheet
+            isOpen={permissionGuideOpen}
+            geoState={geoState}
+            locating={locating}
+            locatingIp={locatingIp}
+            ipError={ipLocationError}
+            onClose={() => setPermissionGuideOpen(false)}
+            onRetryGps={handleLocateMe}
+            onUseApproximateIp={() => void handleUseApproximateIpLocation()}
+            onOpenSearch={handleOpenSearch}
+          />
+        </Suspense>
+      )}
+
+      <ArtErrorBoundary artId="scrub-theme" silent>
+        <ScrubThemeAndDebugDriver
+          scenesByHour={scenesByHour}
+          liveScene={effectiveScene}
+          liveCondition={effectiveCondition}
+          paperTheme={paperTheme}
+          surfaceTone={surfaceTone}
+          skyThemeControllerRef={skyThemeControllerRef}
+          hasInlineSkyVarsRef={hasInlineSkyVarsRef}
+          disabled={debugIcons || debugSky || debugAmbient}
+        />
+      </ArtErrorBoundary>
+
+      {import.meta.env.DEV &&
+        DevPerfOverlay &&
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('debug') === 'perf' && (
+          <Suspense fallback={null}>
+            <DevPerfOverlay />
+          </Suspense>
+        )}
+
+      {import.meta.env.DEV &&
+        DevA11yAuditOverlay &&
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('debug') === 'a11y' && (
+          <Suspense fallback={null}>
+            <DevA11yAuditOverlay />
+          </Suspense>
+        )}
+
+      {import.meta.env.DEV &&
+        DevSoakDebugRunner &&
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('debug') === 'soak' && (
+          <Suspense fallback={null}>
+            <DevSoakDebugRunner onOverrideScene={setSoakSceneOverride} />
+          </Suspense>
+        )}
     </div>
   );
 }

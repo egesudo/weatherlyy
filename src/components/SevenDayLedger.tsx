@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   convertTemp,
   formatSpeed,
@@ -15,7 +15,7 @@ interface SevenDayLedgerProps {
   paperTone?: TimeOfDayTone;
 }
 
-export function SevenDayLedger({ daily, unit, paperTone = 'day' }: SevenDayLedgerProps) {
+export const SevenDayLedger = memo(function SevenDayLedger({ daily, unit, paperTone = 'day' }: SevenDayLedgerProps) {
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
   const firstDayKey = daily.map((d) => d.dateIso).join(',');
 
@@ -48,7 +48,7 @@ export function SevenDayLedger({ daily, unit, paperTone = 'day' }: SevenDayLedge
       </div>
 
       <div className="divide-y divide-[var(--rule-pencil)]/50">
-        {daily.map((day) => {
+        {daily.map((day, idx) => {
           const isExpanded = expandedDate === day.dateIso;
           const dailyDesc = describeDailySky(day, paperTone);
           const leftPct = ((day.tempMin - weekMin) / weekSpan) * 100;
@@ -84,6 +84,7 @@ export function SevenDayLedger({ daily, unit, paperTone = 'day' }: SevenDayLedge
                   scene={dailyDesc.sceneParams}
                   label={dailyDesc.label}
                   size="sm"
+                  priority={idx < 3 ? 'visible' : 'near'}
                 />
 
                 {/* Daily condition label with mm total underneath (plus mobile rain% when dry) */}
@@ -168,4 +169,4 @@ export function SevenDayLedger({ daily, unit, paperTone = 'day' }: SevenDayLedge
       </div>
     </section>
   );
-}
+});

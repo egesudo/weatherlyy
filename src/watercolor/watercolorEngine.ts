@@ -1,5 +1,18 @@
+import { FLAGS } from '../config/flags';
+import { logDiagnostic } from '../services/geolocationService';
 import { SceneState, TimeOfDayTone } from '../types/weather';
+import { safeRun } from '../utils/safeRun';
 import { ResolvedScenePalette, resolveScenePalette } from './oklab';
+import {
+  measurePaintWithMarks,
+  recordCacheEviction,
+  recordCacheLookup,
+} from './paintMetrics';
+import {
+  createPaintQueue,
+  paintQueue,
+  PaintPriority,
+} from './paintQueue';
 import {
   DetailSymbolType,
   WATERCOLOR_PALETTE as P,
@@ -43,35 +56,150 @@ export interface SceneSpriteBundle {
   precipTile: HTMLCanvasElement | null;
   lightningSprite: HTMLCanvasElement | null;
   leafSprite: HTMLCanvasElement | null;
+  complete?: boolean;
+  buildToken?: number;
+  isPrewarm?: boolean;
+}
+
+export interface BorderAlphaInspection {
+  ok: boolean;
+  checkedPixels: number;
+  getImageDataCalls: number;
+  maxBorderAlpha: number;
+  firstViolation: { x: number; y: number; alpha: number } | null;
+}
+
+function isDebugIconsMode(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('debug') === 'icons'
+  );
+}
+
+function isDevEnvironment(): boolean {
+  return (
+    typeof import.meta !== 'undefined' &&
+    Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV)
+  );
+}
+
+function shouldRunBorderAssertions(): boolean {
+  return isDevEnvironment() || isDebugIconsMode();
 }
 
 /**
- * Runtime assertion guaranteeing every painted sprite has transparent outer corners
- * (alpha === 0 at all 4 corner pixels) so rectangular tile boxes can never appear.
+ * Inspects outer border pixels for alpha === 0 using at most 2 getImageData calls
+ * (falls back gracefully when given minimal 1x1 test mocks).
+ */
+export function inspectCanvasBorderAlpha(
+  canvas: HTMLCanvasElement
+): BorderAlphaInspection {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w < 2 || h < 2) {
+    return {
+      ok: true,
+      checkedPixels: 0,
+      getImageDataCalls: 0,
+      maxBorderAlpha: 0,
+      firstViolation: null,
+    };
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx || typeof ctx.getImageData !== 'function') {
+    return {
+      ok: true,
+      checkedPixels: 0,
+      getImageDataCalls: 0,
+      maxBorderAlpha: 0,
+      firstViolation: null,
+    };
+  }
+
+  let getImageDataCalls = 0;
+  let checkedPixels = 0;
+  let maxBorderAlpha = 0;
+  let firstViolation: { x: number; y: number; alpha: number } | null = null;
+
+  const fullImg = ctx.getImageData(0, 0, w, h);
+  getImageDataCalls += 1;
+
+  if (fullImg && fullImg.data && fullImg.data.length >= w * h * 4) {
+    const data = fullImg.data;
+    const recordPixel = (x: number, y: number) => {
+      const a = data[(y * w + x) * 4 + 3];
+      checkedPixels += 1;
+      if (a > maxBorderAlpha) maxBorderAlpha = a;
+      if (a !== 0 && !firstViolation) {
+        firstViolation = { x, y, alpha: a };
+      }
+    };
+
+    // Top & bottom border rows
+    for (let x = 0; x < w; x++) {
+      recordPixel(x, 0);
+      recordPixel(x, h - 1);
+    }
+    // Left & right border columns
+    for (let y = 1; y < h - 1; y++) {
+      recordPixel(0, y);
+      recordPixel(w - 1, y);
+    }
+  } else {
+    // Minimal mock canvas compatibility (single-pixel corner mocks)
+    const corners: Array<[number, number]> = [
+      [0, 0],
+      [w - 1, 0],
+      [0, h - 1],
+      [w - 1, h - 1],
+    ];
+    for (const [x, y] of corners) {
+      const a =
+        x === 0 && y === 0 && fullImg?.data?.length === 4
+          ? fullImg.data[3]
+          : (() => {
+              getImageDataCalls += 1;
+              return ctx.getImageData(x, y, 1, 1).data[3];
+            })();
+      checkedPixels += 1;
+      if (a > maxBorderAlpha) maxBorderAlpha = a;
+      if (a !== 0 && !firstViolation) {
+        firstViolation = { x, y, alpha: a };
+      }
+    }
+  }
+
+  return {
+    ok: firstViolation === null,
+    checkedPixels,
+    getImageDataCalls,
+    maxBorderAlpha,
+    firstViolation,
+  };
+}
+
+/**
+ * Runtime assertion guaranteeing every painted sprite has transparent outer borders
+ * (alpha === 0) so rectangular tile boxes can never appear.
+ * In browser builds, runs only in DEV or ?debug=icons and never throws in production.
  */
 export function assertCanvasCornersTransparent(
   canvas: HTMLCanvasElement,
   label = 'sprite'
 ): void {
-  const w = canvas.width;
-  const h = canvas.height;
-  if (w < 2 || h < 2) return;
-  const ctx = canvas.getContext('2d');
-  if (!ctx || typeof ctx.getImageData !== 'function') return;
-
-  const corners: Array<[number, number]> = [
-    [0, 0],
-    [w - 1, 0],
-    [0, h - 1],
-    [w - 1, h - 1],
-  ];
-  for (const [x, y] of corners) {
-    const a = ctx.getImageData(x, y, 1, 1).data[3];
-    if (a !== 0) {
-      throw new Error(
-        `Opaque tile violation in "${label}": corner (${x},${y}) alpha=${a} (expected 0).`
-      );
+  if (typeof window !== 'undefined' && !shouldRunBorderAssertions()) {
+    return;
+  }
+  const result = inspectCanvasBorderAlpha(canvas);
+  if (!result.ok && result.firstViolation) {
+    const { x, y, alpha } = result.firstViolation;
+    const message = `Opaque tile violation in "${label}": corner (${x},${y}) alpha=${alpha} (expected 0).`;
+    if (typeof window !== 'undefined' && !isDevEnvironment()) {
+      console.warn(message);
+      logDiagnostic('art', 'warn', message);
+      return;
     }
+    throw new Error(message);
   }
 }
 
@@ -436,7 +564,13 @@ function buildNoiseDisplacedPerimeter(
     });
   }
 
-  return subdividePolygon(pts, 2, 0.22, rng);
+  const rawPoly = subdividePolygon(pts, 2, 0.22, rng);
+  const marginX = Math.max(3, w * 0.014);
+  const marginY = Math.max(3, h * 0.022);
+  return rawPoly.map((p) => ({
+    x: Math.max(marginX, Math.min(w - marginX, p.x)),
+    y: Math.max(marginY, Math.min(h - marginY, p.y)),
+  }));
 }
 
 /**
@@ -481,10 +615,20 @@ function applyRaggedDeckleEdge(
     mctx.fill();
   }
 
+  // Guarantee the outermost 2px frame of the deckle mask stays strictly transparent
+  const mw = maskCanvas.width;
+  const mh = maskCanvas.height;
+  mctx.clearRect(0, 0, mw, 2);
+  mctx.clearRect(0, mh - 2, mw, 2);
+  mctx.clearRect(0, 0, 2, mh);
+  mctx.clearRect(mw - 2, 0, 2, mh);
+
   ctx.save();
   ctx.globalCompositeOperation = 'destination-in';
   ctx.drawImage(maskCanvas, 0, 0, w, h);
   ctx.restore();
+  maskCanvas.width = 0;
+  maskCanvas.height = 0;
 }
 
 // Cached seamless cold-press cotton paper grain canvas (generated once!)
@@ -539,6 +683,32 @@ export function applyPaperGrain(
   ctx.restore();
 }
 
+const trackedLiveCanvases = new WeakSet<HTMLCanvasElement>();
+let liveCanvasCount = 0;
+
+export function registerLiveCanvas(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0) return;
+  if (trackedLiveCanvases.has(canvas)) return;
+  trackedLiveCanvases.add(canvas);
+  liveCanvasCount += 1;
+}
+
+export function getLiveCanvasCount(): number {
+  return liveCanvasCount;
+}
+
+export const SPRITE_SAFE_MARGIN_PX = 2;
+
+export function getMistSpriteDimensions(
+  width: number,
+  variant: 'hero' | 'horizon'
+): { width: number; height: number } {
+  return {
+    width: Math.round(width * 0.66),
+    height: variant === 'horizon' ? 48 : 32,
+  };
+}
+
 function makeOffscreenCanvas(
   width: number,
   height: number,
@@ -551,23 +721,80 @@ function makeOffscreenCanvas(
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(2, Math.round(width * dpr));
   canvas.height = Math.max(2, Math.round(height * dpr));
+  registerLiveCanvas(canvas);
   const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  if (!ctx) {
+    releaseCanvasMemory(canvas);
+    return null;
+  }
 
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.save();
   ctx.scale(dpr, dpr);
-  painter(ctx, width, height);
-  if (!skipPaperGrain) {
-    applyPaperGrain(ctx, width, height, 0.14);
+  const margin = width >= 10 && height >= 10 ? SPRITE_SAFE_MARGIN_PX : 1;
+  if (width > margin * 2 && height > margin * 2) {
+    ctx.beginPath();
+    ctx.rect(margin, margin, width - margin * 2, height - margin * 2);
+    ctx.clip();
   }
+  safeRun(
+    () => {
+      painter(ctx, width, height);
+      if (!skipPaperGrain) {
+        applyPaperGrain(ctx, width, height, 0.14);
+      }
+    },
+    (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      logDiagnostic('art', 'error', `Katman çiziminde hata (${debugLabel})`, msg);
+    }
+  );
   ctx.restore();
 
-  assertCanvasCornersTransparent(canvas, debugLabel);
+  if (shouldRunBorderAssertions()) {
+    assertCanvasCornersTransparent(canvas, debugLabel);
+  }
   return canvas;
 }
 
 const staticLayerCache = new Map<string, HTMLCanvasElement>();
+const STATIC_LAYER_CACHE_MAX_ENTRIES = 220;
+
+export function releaseCanvasMemory(canvas: HTMLCanvasElement | null | undefined): void {
+  if (!canvas) return;
+  if (trackedLiveCanvases.delete(canvas)) {
+    liveCanvasCount = Math.max(0, liveCanvasCount - 1);
+  }
+  if (canvas.width !== 0) canvas.width = 0;
+  if (canvas.height !== 0) canvas.height = 0;
+}
+
+export function getCachedCanvasIfPresent(cacheKey: string): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const existing = staticLayerCache.get(cacheKey);
+  if (!existing) return null;
+  if (FLAGS.artV2) {
+    staticLayerCache.delete(cacheKey);
+    staticLayerCache.set(cacheKey, existing);
+  }
+  recordCacheLookup(true);
+  return existing;
+}
+
+export function paintForecastWashPlaceholder(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number
+): void {
+  const rng = createSeededRng(104729);
+  const poly = makeEllipsePolygon(w / 2, h / 2, w * 0.3, h * 0.24, 9, rng, 0.14);
+  ctx.save();
+  traceClosedPath(ctx, poly);
+  ctx.globalAlpha = 0.3;
+  ctx.fillStyle = P.skyLight;
+  ctx.fill();
+  ctx.restore();
+}
 
 export function getOrCreateCachedCanvas(
   cacheKey: string,
@@ -579,14 +806,31 @@ export function getOrCreateCachedCanvas(
 ): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
   const existing = staticLayerCache.get(cacheKey);
-  if (existing) return existing;
+  if (existing) {
+    if (FLAGS.artV2) {
+      staticLayerCache.delete(cacheKey);
+      staticLayerCache.set(cacheKey, existing);
+    }
+    recordCacheLookup(true);
+    return existing;
+  }
 
-  const canvas = makeOffscreenCanvas(width, height, dpr, painter, skipPaperGrain, cacheKey);
+  recordCacheLookup(false);
+  const canvas = measurePaintWithMarks('icon', cacheKey, () =>
+    makeOffscreenCanvas(width, height, dpr, painter, skipPaperGrain, cacheKey)
+  );
   if (!canvas) return null;
 
-  if (staticLayerCache.size > 220) {
+  if (staticLayerCache.size >= STATIC_LAYER_CACHE_MAX_ENTRIES) {
     const firstKey = staticLayerCache.keys().next().value;
-    if (firstKey) staticLayerCache.delete(firstKey);
+    if (firstKey) {
+      const oldest = staticLayerCache.get(firstKey);
+      staticLayerCache.delete(firstKey);
+      if (oldest) {
+        releaseCanvasMemory(oldest);
+        recordCacheEviction(1);
+      }
+    }
   }
   staticLayerCache.set(cacheKey, canvas);
   return canvas;
@@ -615,7 +859,7 @@ function paintStackedGlowWashes(
       baseAlpha: ring.alpha,
       edgeAlpha: ring.edgeAlpha,
       edgeWidth: 0.85,
-      roughness: 0.24,
+      roughness: 0.18,
       subdivisions: 2,
       innerLift: false,
     });
@@ -632,7 +876,7 @@ function paintIsolatedMoonSprite(
   withHalo: boolean
 ): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
-  const box = Math.ceil(radius * 4.4);
+  const box = Math.ceil(radius * 5.0);
   const canvas = document.createElement('canvas');
   canvas.width = box;
   canvas.height = box;
@@ -640,11 +884,22 @@ function paintIsolatedMoonSprite(
   if (!ctx) return null;
 
   ctx.clearRect(0, 0, box, box);
+  ctx.save();
+  if (box > SPRITE_SAFE_MARGIN_PX * 2) {
+    ctx.beginPath();
+    ctx.rect(
+      SPRITE_SAFE_MARGIN_PX,
+      SPRITE_SAFE_MARGIN_PX,
+      box - SPRITE_SAFE_MARGIN_PX * 2,
+      box - SPRITE_SAFE_MARGIN_PX * 2
+    );
+    ctx.clip();
+  }
   const cx = box / 2;
   const cy = box / 2;
 
   if (withHalo) {
-    paintStackedGlowWashes(ctx, cx, cy, radius * 1.18, pal.moonHalo, pal.cloudRim, seed + 5, 0.13);
+    paintStackedGlowWashes(ctx, cx, cy, radius * 1.15, pal.moonHalo, pal.cloudRim, seed + 5, 0.13);
   }
 
   // Painted cream moon disc (transparent destination-out cut carves shadow cleanly)
@@ -684,7 +939,10 @@ function paintIsolatedMoonSprite(
     }
   }
 
-  assertCanvasCornersTransparent(canvas, 'isolatedMoon');
+  ctx.restore();
+  if (shouldRunBorderAssertions()) {
+    assertCanvasCornersTransparent(canvas, 'isolatedMoon');
+  }
   return canvas;
 }
 
@@ -1623,23 +1881,23 @@ function paintCloudWashSprite(
   const lobes: Array<{ cx: number; cy: number; rx: number; ry: number; bleed?: boolean }> =
     variantIndex % 3 === 0
       ? [
-          { cx: w * 0.3, cy: h * 0.56, rx: w * 0.16, ry: h * 0.22 },
-          { cx: w * 0.48, cy: h * 0.45, rx: w * 0.22, ry: h * 0.28, bleed: true },
-          { cx: w * 0.66, cy: h * 0.53, rx: w * 0.18, ry: h * 0.22 },
-          { cx: w * 0.79, cy: h * 0.6, rx: w * 0.11, ry: h * 0.15 },
+          { cx: w * 0.31, cy: h * 0.55, rx: w * 0.15, ry: h * 0.19 },
+          { cx: w * 0.49, cy: h * 0.48, rx: w * 0.19, ry: h * 0.21, bleed: true },
+          { cx: w * 0.66, cy: h * 0.53, rx: w * 0.16, ry: h * 0.19 },
+          { cx: w * 0.77, cy: h * 0.58, rx: w * 0.1, ry: h * 0.14 },
         ]
       : variantIndex % 3 === 1
         ? [
-            { cx: w * 0.22, cy: h * 0.58, rx: w * 0.13, ry: h * 0.17 },
-            { cx: w * 0.41, cy: h * 0.48, rx: w * 0.21, ry: h * 0.25, bleed: true },
-            { cx: w * 0.61, cy: h * 0.46, rx: w * 0.19, ry: h * 0.25 },
-            { cx: w * 0.77, cy: h * 0.57, rx: w * 0.13, ry: h * 0.18 },
+            { cx: w * 0.24, cy: h * 0.56, rx: w * 0.12, ry: h * 0.16 },
+            { cx: w * 0.42, cy: h * 0.49, rx: w * 0.18, ry: h * 0.21, bleed: true },
+            { cx: w * 0.61, cy: h * 0.49, rx: w * 0.17, ry: h * 0.21 },
+            { cx: w * 0.76, cy: h * 0.56, rx: w * 0.12, ry: h * 0.16 },
           ]
         : [
-            { cx: w * 0.25, cy: h * 0.55, rx: w * 0.15, ry: h * 0.2 },
-            { cx: w * 0.46, cy: h * 0.5, rx: w * 0.22, ry: h * 0.24, bleed: true },
-            { cx: w * 0.64, cy: h * 0.47, rx: w * 0.18, ry: h * 0.25 },
-            { cx: w * 0.78, cy: h * 0.58, rx: w * 0.12, ry: h * 0.16 },
+            { cx: w * 0.26, cy: h * 0.55, rx: w * 0.14, ry: h * 0.18 },
+            { cx: w * 0.46, cy: h * 0.5, rx: w * 0.19, ry: h * 0.2, bleed: true },
+            { cx: w * 0.64, cy: h * 0.49, rx: w * 0.16, ry: h * 0.21 },
+            { cx: w * 0.77, cy: h * 0.57, rx: w * 0.11, ry: h * 0.15 },
           ];
 
   lobes.forEach((lobe, idx) => {
@@ -1651,7 +1909,7 @@ function paintCloudWashSprite(
       baseAlpha: tone === 'night' ? 0.42 : 0.28,
       edgeAlpha: tone === 'night' ? 0.34 : 0.2,
       edgeWidth: 1.0,
-      roughness: 0.32,
+      roughness: 0.2,
       subdivisions: 2,
       innerLift: false,
     });
@@ -1662,9 +1920,9 @@ function paintCloudWashSprite(
   ctx.globalCompositeOperation = 'destination-out';
   const rng = createSeededRng(seed + 77);
   const crown = subdividePolygon(
-    makeEllipsePolygon(w * 0.48, h * 0.38, w * 0.19, h * 0.11, 8, rng, 0.2),
+    makeEllipsePolygon(w * 0.48, h * 0.4, w * 0.17, h * 0.1, 8, rng, 0.16),
     2,
-    0.2,
+    0.18,
     rng
   );
   traceClosedPath(ctx, crown);
@@ -1688,7 +1946,7 @@ function paintSunGlowSprite(
     ctx,
     w / 2,
     h / 2,
-    w * 0.26,
+    w * 0.2,
     haloColor,
     rimColor,
     hashString(`glow:${condition}:${scene.isDay}`),
@@ -1747,56 +2005,390 @@ function paintTwinkleStarGroup(
   }
 }
 
-const sceneBundleCache = new Map<string, SceneSpriteBundle>();
+export const SCENE_BUNDLE_CACHE_BUDGET_BYTES = 24 * 1024 * 1024;
+export const LOW_MEMORY_BUNDLE_BUDGET_BYTES = 16 * 1024 * 1024;
 
-export function getOrCreateSceneLayerBundle(
+export interface DeviceCapabilityLike {
+  deviceMemory?: number;
+  hardwareConcurrency?: number;
+}
+
+export function isLowMemoryDevice(
+  nav: DeviceCapabilityLike | undefined =
+    typeof navigator !== 'undefined'
+      ? (navigator as unknown as DeviceCapabilityLike)
+      : undefined
+): boolean {
+  if (!nav) return false;
+  if (typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 4) {
+    return true;
+  }
+  if (
+    typeof nav.hardwareConcurrency === 'number' &&
+    nav.hardwareConcurrency > 0 &&
+    nav.hardwareConcurrency <= 4
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function getHeroMaxDpr(
+  artV2 = FLAGS.artV2,
+  nav?: DeviceCapabilityLike
+): number {
+  return artV2 && isLowMemoryDevice(nav) ? 1.5 : 2;
+}
+
+export function getSceneBundleBudgetBytes(
+  artV2 = FLAGS.artV2,
+  nav?: DeviceCapabilityLike
+): number {
+  return artV2 && isLowMemoryDevice(nav)
+    ? LOW_MEMORY_BUNDLE_BUDGET_BYTES
+    : SCENE_BUNDLE_CACHE_BUDGET_BYTES;
+}
+
+export function releaseSceneBundleMemory(bundle: SceneSpriteBundle | null | undefined): void {
+  if (!bundle) return;
+  releaseCanvasMemory(bundle.staticBase);
+  releaseCanvasMemory(bundle.treeSwaySheet);
+  releaseCanvasMemory(bundle.sunGlowSprite);
+  releaseCanvasMemory(bundle.mistSprite);
+  releaseCanvasMemory(bundle.precipTile);
+  releaseCanvasMemory(bundle.lightningSprite);
+  releaseCanvasMemory(bundle.leafSprite);
+  for (const c of bundle.cloudSprites) {
+    releaseCanvasMemory(c);
+  }
+  if (bundle.starSprites) {
+    for (const c of bundle.starSprites) {
+      releaseCanvasMemory(c);
+    }
+  }
+}
+
+interface CachedBundleEntry {
+  bundle: SceneSpriteBundle;
+  bytes: number;
+}
+
+const sceneBundleCache = new Map<string, CachedBundleEntry>();
+let sceneBundleCacheBytes = 0;
+
+function estimateCanvasBytes(canvas: HTMLCanvasElement | null | undefined): number {
+  if (!canvas) return 0;
+  const w = typeof canvas.width === 'number' ? canvas.width : 0;
+  const h = typeof canvas.height === 'number' ? canvas.height : 0;
+  return Math.max(0, w * h * 4);
+}
+
+export function estimateBundleBytes(bundle: SceneSpriteBundle): number {
+  let bytes = 0;
+  bytes += estimateCanvasBytes(bundle.staticBase);
+  bytes += estimateCanvasBytes(bundle.treeSwaySheet);
+  bytes += estimateCanvasBytes(bundle.sunGlowSprite);
+  bytes += estimateCanvasBytes(bundle.mistSprite);
+  bytes += estimateCanvasBytes(bundle.precipTile);
+  bytes += estimateCanvasBytes(bundle.lightningSprite);
+  bytes += estimateCanvasBytes(bundle.leafSprite);
+  for (const c of bundle.cloudSprites) {
+    bytes += estimateCanvasBytes(c);
+  }
+  if (bundle.starSprites) {
+    for (const c of bundle.starSprites) {
+      bytes += estimateCanvasBytes(c);
+    }
+  }
+  if (bytes > 0) return bytes;
+  const fallbackDpr = Math.min(bundle.dpr || 1, 2);
+  return Math.max(0, Math.round(bundle.width * bundle.height * fallbackDpr * fallbackDpr * 4));
+}
+
+export function getSceneBundleCacheStats(): {
+  entries: number;
+  bytes: number;
+  estimatedMb: number;
+  budgetMb: number;
+  staticEntries: number;
+  staticBytes: number;
+  totalEstimatedMb: number;
+} {
+  let staticBytes = 0;
+  for (const c of staticLayerCache.values()) {
+    staticBytes += estimateCanvasBytes(c);
+  }
+  const budgetBytes = getSceneBundleBudgetBytes();
+  const totalBytes = sceneBundleCacheBytes + staticBytes;
+  return {
+    entries: sceneBundleCache.size,
+    bytes: sceneBundleCacheBytes,
+    estimatedMb: Number((sceneBundleCacheBytes / (1024 * 1024)).toFixed(2)),
+    budgetMb: Number((budgetBytes / (1024 * 1024)).toFixed(0)),
+    staticEntries: staticLayerCache.size,
+    staticBytes,
+    totalEstimatedMb: Number((totalBytes / (1024 * 1024)).toFixed(2)),
+  };
+}
+
+export function createSceneBundleLruStore(
+  budgetBytes = getSceneBundleBudgetBytes(),
+  options?: { releaseOnEvict?: boolean }
+) {
+  const store = new Map<string, CachedBundleEntry>();
+  let totalBytes = 0;
+  let evictionCount = 0;
+  const releaseOnEvict = options?.releaseOnEvict ?? true;
+
+  const get = (key: string): SceneSpriteBundle | undefined => {
+    const existing = store.get(key);
+    if (!existing) return undefined;
+    // True LRU: re-insert on hit
+    store.delete(key);
+    store.set(key, existing);
+    return existing.bundle;
+  };
+
+  const set = (key: string, bundle: SceneSpriteBundle): number => {
+    const bytes = estimateBundleBytes(bundle);
+    const prev = store.get(key);
+    if (prev) {
+      totalBytes = Math.max(0, totalBytes - prev.bytes);
+      store.delete(key);
+    }
+    store.set(key, { bundle, bytes });
+    totalBytes += bytes;
+
+    while (totalBytes > budgetBytes && store.size > 1) {
+      const oldestKey = store.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = store.get(oldestKey);
+      store.delete(oldestKey);
+      if (oldest) {
+        totalBytes = Math.max(0, totalBytes - oldest.bytes);
+        evictionCount += 1;
+        if (releaseOnEvict) {
+          releaseSceneBundleMemory(oldest.bundle);
+        }
+      }
+    }
+    return totalBytes;
+  };
+
+  const keys = (): string[] => Array.from(store.keys());
+  const stats = () => ({
+    entries: store.size,
+    bytes: totalBytes,
+    estimatedMb: Number((totalBytes / (1024 * 1024)).toFixed(2)),
+    evictions: evictionCount,
+  });
+
+  return { get, set, keys, stats };
+}
+
+export interface SceneBundleBuildOptions {
+  priority?: PaintPriority;
+  isPrewarm?: boolean;
+  isCurrent?: () => boolean;
+  queue?: ReturnType<typeof createPaintQueue>;
+  artV2Override?: boolean;
+  stageAOnly?: boolean;
+}
+
+export interface StagedLayerTask {
+  label: string;
+  paint: () => void;
+}
+
+interface StagedBundleControl {
+  key: string;
+  token: number;
+  cancelled: boolean;
+  remainingTasks: number;
+  cancelJobs: Array<() => void>;
+  completeListeners: Set<() => void>;
+}
+
+const MAX_PREWARMED_BUNDLES = 2;
+const prewarmedBundleKeys: string[] = [];
+const stagedBundleControls = new WeakMap<SceneSpriteBundle, StagedBundleControl>();
+
+function removePrewarmKey(key: string): void {
+  const idx = prewarmedBundleKeys.indexOf(key);
+  if (idx >= 0) {
+    prewarmedBundleKeys.splice(idx, 1);
+  }
+}
+
+export function cancelSceneBundleBuild(
+  bundle: SceneSpriteBundle | null | undefined
+): void {
+  if (!bundle) return;
+  const ctrl = stagedBundleControls.get(bundle);
+  if (!ctrl || ctrl.cancelled) return;
+  ctrl.cancelled = true;
+  ctrl.token += 1;
+  bundle.buildToken = ctrl.token;
+  for (const cancelFn of ctrl.cancelJobs) {
+    cancelFn();
+  }
+  ctrl.cancelJobs.length = 0;
+  ctrl.completeListeners.clear();
+}
+
+export function onSceneBundleComplete(
+  bundle: SceneSpriteBundle,
+  cb: () => void
+): () => void {
+  if (bundle.complete !== false) {
+    cb();
+    return () => undefined;
+  }
+  const ctrl = stagedBundleControls.get(bundle);
+  if (!ctrl) {
+    cb();
+    return () => undefined;
+  }
+  ctrl.completeListeners.add(cb);
+  return () => {
+    ctrl.completeListeners.delete(cb);
+  };
+}
+
+function evictCachedSceneBundleKey(key: string): void {
+  const existing = sceneBundleCache.get(key);
+  if (!existing) return;
+  sceneBundleCache.delete(key);
+  sceneBundleCacheBytes = Math.max(0, sceneBundleCacheBytes - existing.bytes);
+  removePrewarmKey(key);
+  cancelSceneBundleBuild(existing.bundle);
+  releaseSceneBundleMemory(existing.bundle);
+  recordCacheEviction(1);
+}
+
+function enforceSceneBundleBudget(protectedKey?: string): void {
+  const budgetBytes = getSceneBundleBudgetBytes();
+  while (sceneBundleCacheBytes > budgetBytes && sceneBundleCache.size > 1) {
+    let victimKey: string | undefined;
+    for (const candidateKey of sceneBundleCache.keys()) {
+      if (candidateKey !== protectedKey) {
+        victimKey = candidateKey;
+        break;
+      }
+    }
+    if (!victimKey) break;
+    evictCachedSceneBundleKey(victimKey);
+  }
+}
+
+function refreshSceneBundleBytes(
+  key: string,
+  expectedBundle: SceneSpriteBundle
+): void {
+  const entry = sceneBundleCache.get(key);
+  if (!entry || entry.bundle !== expectedBundle) return;
+  const nextBytes = estimateBundleBytes(expectedBundle);
+  sceneBundleCacheBytes =
+    Math.max(0, sceneBundleCacheBytes - entry.bytes) + nextBytes;
+  entry.bytes = nextBytes;
+  enforceSceneBundleBudget(key);
+}
+
+/**
+ * Pure/testable staged layer runner that binds a generation token to a bundle,
+ * prevents stale jobs from mutating superseded/cancelled bundles, and fires completion
+ * callbacks once all staged tasks finish.
+ */
+export function scheduleStagedBundleTasks(
+  bundle: SceneSpriteBundle,
+  tasks: StagedLayerTask[],
+  options?: {
+    queue?: ReturnType<typeof createPaintQueue>;
+    priority?: PaintPriority;
+    isCurrent?: () => boolean;
+    onLayerApplied?: () => void;
+    onAllComplete?: () => void;
+  }
+): () => void {
+  const existingCtrl = stagedBundleControls.get(bundle);
+  const nextToken = (existingCtrl?.token ?? bundle.buildToken ?? 0) + 1;
+  if (existingCtrl) {
+    cancelSceneBundleBuild(bundle);
+  }
+
+  const ctrl: StagedBundleControl = {
+    key: bundle.key,
+    token: nextToken,
+    cancelled: false,
+    remainingTasks: tasks.length,
+    cancelJobs: [],
+    completeListeners: new Set(),
+  };
+  bundle.buildToken = nextToken;
+  bundle.complete = tasks.length === 0;
+  stagedBundleControls.set(bundle, ctrl);
+
+  if (tasks.length === 0) {
+    options?.onAllComplete?.();
+    return () => cancelSceneBundleBuild(bundle);
+  }
+
+  const targetQueue = options?.queue ?? paintQueue;
+  const priority = options?.priority ?? 'visible';
+  const expectedToken = nextToken;
+
+  for (const task of tasks) {
+    const cancelJob = targetQueue.enqueue({
+      key: `${bundle.key}:layer:${task.label}`,
+      priority,
+      token: expectedToken,
+      isCurrent: () => {
+        if (ctrl.cancelled || ctrl.token !== expectedToken) return false;
+        if (options?.isCurrent && !options.isCurrent()) return false;
+        return true;
+      },
+      job: () => {
+        if (ctrl.cancelled || ctrl.token !== expectedToken) return;
+        measurePaintWithMarks('hero', `${bundle.key}:${task.label}`, () => {
+          safeRun(
+            () => task.paint(),
+            (err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              logDiagnostic('art', 'error', `Katman boyama hatası (${task.label})`, msg);
+            }
+          );
+        });
+        if (ctrl.cancelled || ctrl.token !== expectedToken) return;
+        options?.onLayerApplied?.();
+        ctrl.remainingTasks -= 1;
+        if (ctrl.remainingTasks <= 0) {
+          bundle.complete = true;
+          options?.onAllComplete?.();
+          const listeners = Array.from(ctrl.completeListeners);
+          ctrl.completeListeners.clear();
+          for (const listener of listeners) {
+            listener();
+          }
+        }
+      },
+    });
+    ctrl.cancelJobs.push(cancelJob);
+  }
+
+  return () => cancelSceneBundleBuild(bundle);
+}
+
+function buildDynamicLayerTasks(
+  bundle: SceneSpriteBundle,
   scene: SceneState,
   width: number,
   height: number,
-  dpr: number,
-  variant: 'hero' | 'horizon'
-): SceneSpriteBundle | null {
-  if (typeof document === 'undefined') return null;
-  const safeDpr = Math.min(dpr || 1, 2);
-  const key = quantizeSceneCacheKey(scene, `${variant}:${width}x${height}:dpr${safeDpr}`);
-  const existing = sceneBundleCache.get(key);
-  if (existing) return existing;
-
-  const condition = mapSceneToCondition(scene);
-  const pal = resolveScenePalette(scene.sunElevation, scene.isDay, condition);
-
-  const staticBase = makeOffscreenCanvas(
-    width,
-    height,
-    safeDpr,
-    (c, w, h) => paintStaticSceneBase(c, w, h, scene, variant),
-    false,
-    `staticBase:${variant}`
-  );
-  if (!staticBase) return null;
-
-  // Vignette subtle 6-frame sway for single tree silhouette
-  const treeSwaySheet =
-    variant === 'hero'
-      ? makeOffscreenCanvas(
-          width * SWAY_FRAMES,
-          height,
-          safeDpr,
-          (c) => {
-            const seed = hashString(`vignette-tree:${condition}:${scene.paperTone}`);
-            const windAmp = 0.9 + Math.min(scene.wind, 50) / 18;
-            for (let f = 0; f < SWAY_FRAMES; f++) {
-              const lean = Math.sin((f / SWAY_FRAMES) * Math.PI * 2) * windAmp;
-              c.save();
-              c.translate(f * width, 0);
-              paintSimpleTreeSilhouette(c, width * 0.72, height * 0.77, 22, 10, 8, pal, seed + 40, lean, false);
-              c.restore();
-            }
-          },
-          true,
-          'treeSwaySheet'
-        )
-      : null;
+  safeDpr: number,
+  variant: 'hero' | 'horizon',
+  condition: WatercolorCondition,
+  pal: ResolvedScenePalette
+): StagedLayerTask[] {
+  const tasks: StagedLayerTask[] = [];
 
   const showMoonGlow = !scene.isDay && scene.moonIlluminationPct >= 3;
   const showSunGlow = scene.isDay;
@@ -1805,37 +2397,46 @@ export function getOrCreateSceneLayerBundle(
     scene.cloud < 0.82 &&
     scene.precipType === 'none' &&
     condition !== 'fog';
-  const glowDiam = variant === 'horizon' ? 160 : 84;
-  const sunGlowSprite = showGlow
-    ? makeOffscreenCanvas(
-        glowDiam,
-        glowDiam,
-        safeDpr,
-        (c, gw, gh) => paintSunGlowSprite(c, gw, gh, condition, scene),
-        true,
-        'sunGlowSprite'
-      )
-    : null;
+  if (showGlow) {
+    const glowDiam = variant === 'horizon' ? 160 : 84;
+    tasks.push({
+      label: 'sunGlowSprite',
+      paint: () => {
+        bundle.sunGlowSprite = makeOffscreenCanvas(
+          glowDiam,
+          glowDiam,
+          safeDpr,
+          (c, gw, gh) => paintSunGlowSprite(c, gw, gh, condition, scene),
+          true,
+          'sunGlowSprite'
+        );
+      },
+    });
+  }
 
-  // Twinkling splash-stars at night (pre-painted into 2 groups, modulated purely by alpha!)
-  const starSprites: HTMLCanvasElement[] = [];
   if (!scene.isDay && scene.cloud < 0.88 && condition !== 'fog') {
     for (let g = 0; g < 2; g++) {
-      const sCanvas = makeOffscreenCanvas(
-        width,
-        height,
-        safeDpr,
-        (c, sw, sh) => paintTwinkleStarGroup(c, sw, sh, g, pal, variant),
-        true,
-        `starSprite:${g}`
-      );
-      if (sCanvas) starSprites.push(sCanvas);
+      const groupIdx = g;
+      tasks.push({
+        label: `starSprite:${groupIdx}`,
+        paint: () => {
+          const sCanvas = makeOffscreenCanvas(
+            width,
+            height,
+            safeDpr,
+            (c, sw, sh) => paintTwinkleStarGroup(c, sw, sh, groupIdx, pal, variant),
+            true,
+            `starSprite:${groupIdx}`
+          );
+          if (sCanvas) {
+            if (!bundle.starSprites) bundle.starSprites = [];
+            bundle.starSprites.push(sCanvas);
+          }
+        },
+      });
     }
   }
 
-  // Drifting cloud wash sprites ONLY when cloud >= 10% (or precip/cloudy)
-  const cloudSprites: HTMLCanvasElement[] = [];
-  const cloudBands: SceneCloudBand[] = [];
   if (scene.cloud >= 0.1 && condition !== 'fog') {
     const cloudTone: CloudWashTone =
       scene.precipType === 'storm' || condition === 'heavyRain'
@@ -1863,115 +2464,386 @@ export function getOrCreateSceneLayerBundle(
           ];
 
     rawBands.forEach((band, idx) => {
-      cloudBands.push(band);
-      const sprite = makeOffscreenCanvas(
-        band.w,
-        band.h,
-        safeDpr,
-        (c, sw, sh) => paintCloudWashSprite(c, sw, sh, idx, cloudTone, pal),
-        true,
-        `cloudSprite:${idx}`
-      );
-      if (sprite) cloudSprites.push(sprite);
+      tasks.push({
+        label: `cloudSprite:${idx}`,
+        paint: () => {
+          const sprite = makeOffscreenCanvas(
+            band.w,
+            band.h,
+            safeDpr,
+            (c, sw, sh) => paintCloudWashSprite(c, sw, sh, idx, cloudTone, pal),
+            true,
+            `cloudSprite:${idx}`
+          );
+          if (sprite) {
+            bundle.cloudBands.push(band);
+            bundle.cloudSprites.push(sprite);
+          }
+        },
+      });
     });
   }
 
-  const mistW = Math.round(width * 0.66);
-  const mistH = variant === 'horizon' ? 38 : 22;
-  const mistSprite =
-    condition === 'fog' || condition === 'drizzle' || condition === 'lightRain'
-      ? makeOffscreenCanvas(
+  if (condition === 'fog' || condition === 'drizzle' || condition === 'lightRain') {
+    const { width: mistW, height: mistH } = getMistSpriteDimensions(width, variant);
+    tasks.push({
+      label: 'mistSprite',
+      paint: () => {
+        bundle.mistSprite = makeOffscreenCanvas(
           mistW,
           mistH,
           safeDpr,
           (c, mw, mh) => {
-            paintOrganicBlob(c, mw / 2, mh / 2, mw * 0.42, mh * 0.34, 991, {
+            paintOrganicBlob(c, mw / 2, mh / 2, mw * 0.28, mh * 0.18, 991, {
               fill: pal.skyHorizon,
               bleedColor: pal.farHill,
               glazes: 2,
               baseAlpha: 0.24,
+              roughness: 0.1,
+              subdivisions: 2,
               innerLift: false,
             });
           },
           true,
           'mistSprite'
-        )
-      : null;
+        );
+      },
+    });
+  }
 
-  const precipTile =
-    scene.precipType !== 'none'
-      ? makeOffscreenCanvas(
+  if (scene.precipType !== 'none') {
+    tasks.push({
+      label: 'precipTile',
+      paint: () => {
+        bundle.precipTile = makeOffscreenCanvas(
           width,
           height,
           safeDpr,
           (c, pw, ph) => paintPrecipTile(c, pw, ph, scene, variant),
           true,
           'precipTile'
-        )
-      : null;
+        );
+      },
+    });
+  }
 
-  const lightningSprite =
-    scene.precipType === 'storm'
-      ? makeOffscreenCanvas(
+  if (scene.precipType === 'storm') {
+    tasks.push({
+      label: 'lightningSprite',
+      paint: () => {
+        bundle.lightningSprite = makeOffscreenCanvas(
           150,
           84,
           safeDpr,
           (c, lw, lh) => {
-            paintOrganicBlob(c, lw / 2, lh / 2, lw * 0.4, lh * 0.36, 712, {
+            paintOrganicBlob(c, lw / 2, lh / 2, lw * 0.3, lh * 0.24, 712, {
               fill: pal.lightning,
               glazes: 2,
               baseAlpha: 0.36,
+              roughness: 0.2,
+              subdivisions: 2,
               innerLift: false,
             });
           },
           true,
           'lightningSprite'
-        )
-      : null;
+        );
+      },
+    });
+  }
 
-  const leafSprite =
-    variant === 'horizon' && scene.wind >= 22
-      ? makeOffscreenCanvas(
+  if (variant === 'horizon' && scene.wind >= 22) {
+    tasks.push({
+      label: 'leafSprite',
+      paint: () => {
+        bundle.leafSprite = makeOffscreenCanvas(
           16,
           12,
           safeDpr,
           (c) => {
-            paintOrganicBlob(c, 8, 6, 4.2, 2.0, 315, {
+            paintOrganicBlob(c, 8, 6, 3.2, 1.4, 315, {
               fill: pal.trees,
               glazes: 2,
               baseAlpha: 0.48,
+              roughness: 0.16,
+              subdivisions: 2,
               innerLift: false,
             });
           },
           true,
           'leafSprite'
-        )
-      : null;
-
-  const bundle: SceneSpriteBundle = {
-    key,
-    dpr: safeDpr,
-    width,
-    height,
-    variant,
-    condition,
-    staticBase,
-    treeSwaySheet,
-    sunGlowSprite,
-    cloudSprites,
-    cloudBands,
-    starSprites,
-    mistSprite,
-    precipTile,
-    lightningSprite,
-    leafSprite,
-  };
-
-  if (sceneBundleCache.size > 48) {
-    const firstKey = sceneBundleCache.keys().next().value;
-    if (firstKey) sceneBundleCache.delete(firstKey);
+        );
+      },
+    });
   }
-  sceneBundleCache.set(key, bundle);
+
+  if (variant === 'hero') {
+    tasks.push({
+      label: 'treeSwaySheet',
+      paint: () => {
+        bundle.treeSwaySheet = makeOffscreenCanvas(
+          width * SWAY_FRAMES,
+          height,
+          safeDpr,
+          (c) => {
+            const seed = hashString(`vignette-tree:${condition}:${scene.paperTone}`);
+            const windAmp = 0.9 + Math.min(scene.wind, 50) / 18;
+            for (let f = 0; f < SWAY_FRAMES; f++) {
+              const lean = Math.sin((f / SWAY_FRAMES) * Math.PI * 2) * windAmp;
+              c.save();
+              c.translate(f * width, 0);
+              if (width > SPRITE_SAFE_MARGIN_PX * 2 && height > SPRITE_SAFE_MARGIN_PX * 2) {
+                c.beginPath();
+                c.rect(
+                  SPRITE_SAFE_MARGIN_PX,
+                  SPRITE_SAFE_MARGIN_PX,
+                  width - SPRITE_SAFE_MARGIN_PX * 2,
+                  height - SPRITE_SAFE_MARGIN_PX * 2
+                );
+                c.clip();
+              }
+              paintSimpleTreeSilhouette(
+                c,
+                width * 0.72,
+                height * 0.77,
+                22,
+                10,
+                8,
+                pal,
+                seed + 40,
+                lean,
+                false
+              );
+              c.restore();
+            }
+          },
+          true,
+          'treeSwaySheet'
+        );
+      },
+    });
+  }
+
+  return tasks;
+}
+
+export function getCachedSceneBundleIfPresent(
+  scene: SceneState,
+  width: number,
+  height: number,
+  dpr: number,
+  variant: 'hero' | 'horizon',
+  artV2Override?: boolean
+): SceneSpriteBundle | null {
+  if (typeof document === 'undefined') return null;
+  const useArtV2 = artV2Override ?? FLAGS.artV2;
+  const safeDpr = Math.min(dpr || 1, getHeroMaxDpr(useArtV2));
+  const key = quantizeSceneCacheKey(scene, `${variant}:${width}x${height}:dpr${safeDpr}`);
+  const existing = sceneBundleCache.get(key);
+  if (!existing) return null;
+  const existingCtrl = stagedBundleControls.get(existing.bundle);
+  if (useArtV2 && !existing.bundle.complete && existingCtrl?.cancelled) {
+    return null;
+  }
+  if (!existing.bundle.staticBase || existing.bundle.staticBase.width <= 0) {
+    return null;
+  }
+  sceneBundleCache.delete(key);
+  sceneBundleCache.set(key, existing);
+  recordCacheLookup(true);
+  return existing.bundle;
+}
+
+export function getOrCreateSceneLayerBundle(
+  scene: SceneState,
+  width: number,
+  height: number,
+  dpr: number,
+  variant: 'hero' | 'horizon',
+  options?: SceneBundleBuildOptions
+): SceneSpriteBundle | null {
+  if (typeof document === 'undefined') return null;
+  const useArtV2 = options?.artV2Override ?? FLAGS.artV2;
+  const safeDpr = Math.min(dpr || 1, getHeroMaxDpr(useArtV2));
+  const key = quantizeSceneCacheKey(scene, `${variant}:${width}x${height}:dpr${safeDpr}`);
+  const existing = sceneBundleCache.get(key);
+  if (existing) {
+    const existingCtrl = stagedBundleControls.get(existing.bundle);
+    const isCancelledStaged =
+      useArtV2 && !existing.bundle.complete && existingCtrl?.cancelled;
+    const isUpgradableStageA =
+      !options?.stageAOnly &&
+      existing.bundle.complete === false &&
+      !existingCtrl;
+    if (isCancelledStaged || isUpgradableStageA) {
+      // Replace incomplete cancelled or Stage-A-only bundle with requested build
+      evictCachedSceneBundleKey(key);
+    } else {
+      // True LRU: re-insert at MRU end on hit
+      sceneBundleCache.delete(key);
+      sceneBundleCache.set(key, existing);
+      if (!options?.isPrewarm && existing.bundle.isPrewarm) {
+        existing.bundle.isPrewarm = false;
+        removePrewarmKey(key);
+      }
+      recordCacheLookup(true);
+      return existing.bundle;
+    }
+  }
+
+  recordCacheLookup(false);
+  const condition = mapSceneToCondition(scene);
+  const pal = resolveScenePalette(scene.sunElevation, scene.isDay, condition);
+
+  if (useArtV2) {
+    const staticBase = measurePaintWithMarks('hero', `${key}:static`, () =>
+      makeOffscreenCanvas(
+        width,
+        height,
+        safeDpr,
+        (c, w, h) => paintStaticSceneBase(c, w, h, scene, variant),
+        false,
+        `staticBase:${variant}`
+      )
+    );
+    if (!staticBase) return null;
+
+    const bundle: SceneSpriteBundle = {
+      key,
+      dpr: safeDpr,
+      width,
+      height,
+      variant,
+      condition,
+      staticBase,
+      treeSwaySheet: null,
+      sunGlowSprite: null,
+      cloudSprites: [],
+      cloudBands: [],
+      starSprites: [],
+      mistSprite: null,
+      precipTile: null,
+      lightningSprite: null,
+      leafSprite: null,
+      complete: false,
+      buildToken: 1,
+      isPrewarm: Boolean(options?.isPrewarm),
+    };
+
+    const bytes = estimateBundleBytes(bundle);
+    sceneBundleCache.set(key, { bundle, bytes });
+    sceneBundleCacheBytes += bytes;
+
+    if (options?.isPrewarm) {
+      removePrewarmKey(key);
+      prewarmedBundleKeys.push(key);
+      while (prewarmedBundleKeys.length > MAX_PREWARMED_BUNDLES) {
+        const oldPrewarmKey = prewarmedBundleKeys.shift();
+        if (!oldPrewarmKey || oldPrewarmKey === key) break;
+        const oldEntry = sceneBundleCache.get(oldPrewarmKey);
+        if (oldEntry?.bundle.isPrewarm) {
+          evictCachedSceneBundleKey(oldPrewarmKey);
+        }
+      }
+    }
+
+    enforceSceneBundleBudget(key);
+
+    const tasks = options?.stageAOnly
+      ? []
+      : buildDynamicLayerTasks(
+          bundle,
+          scene,
+          width,
+          height,
+          safeDpr,
+          variant,
+          condition,
+          pal
+        );
+    if (!options?.stageAOnly) {
+      scheduleStagedBundleTasks(bundle, tasks, {
+        queue: options?.queue,
+        priority: options?.priority ?? 'visible',
+        isCurrent: () => {
+          if (options?.isCurrent && !options.isCurrent()) return false;
+          const current = sceneBundleCache.get(key);
+          return Boolean(current && current.bundle === bundle);
+        },
+        onLayerApplied: () => refreshSceneBundleBytes(key, bundle),
+      });
+    }
+
+    return bundle;
+  }
+
+  const bundle = measurePaintWithMarks('hero', key, () => {
+    const staticBase = makeOffscreenCanvas(
+      width,
+      height,
+      safeDpr,
+      (c, w, h) => paintStaticSceneBase(c, w, h, scene, variant),
+      false,
+      `staticBase:${variant}`
+    );
+    if (!staticBase) return null;
+
+    const syncBundle: SceneSpriteBundle = {
+      key,
+      dpr: safeDpr,
+      width,
+      height,
+      variant,
+      condition,
+      staticBase,
+      treeSwaySheet: null,
+      sunGlowSprite: null,
+      cloudSprites: [],
+      cloudBands: [],
+      starSprites: [],
+      mistSprite: null,
+      precipTile: null,
+      lightningSprite: null,
+      leafSprite: null,
+      complete: !options?.stageAOnly,
+    };
+
+    if (!options?.stageAOnly) {
+      const tasks = buildDynamicLayerTasks(
+        syncBundle,
+        scene,
+        width,
+        height,
+        safeDpr,
+        variant,
+        condition,
+        pal
+      );
+      for (const task of tasks) {
+        safeRun(
+          () => task.paint(),
+          (err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            logDiagnostic('art', 'error', `Katman boyama hatası (${task.label})`, msg);
+          }
+        );
+      }
+    }
+    return syncBundle;
+  });
+
+  if (!bundle) return null;
+
+  const bytes = estimateBundleBytes(bundle);
+  const prev = sceneBundleCache.get(key);
+  if (prev) {
+    sceneBundleCacheBytes = Math.max(0, sceneBundleCacheBytes - prev.bytes);
+    sceneBundleCache.delete(key);
+  }
+  sceneBundleCache.set(key, { bundle, bytes });
+  sceneBundleCacheBytes += bytes;
+
+  enforceSceneBundleBudget(key);
   return bundle;
 }
 
@@ -1982,6 +2854,15 @@ export function renderAnimatedSceneFrame(
   scene: SceneState,
   elapsedSec: number
 ): void {
+  if (
+    !bundle ||
+    !bundle.staticBase ||
+    bundle.staticBase.width <= 0 ||
+    bundle.staticBase.height <= 0
+  ) {
+    return;
+  }
+
   const { width: w, height: h, dpr, variant, condition } = bundle;
   const isHorizon = variant === 'horizon';
   const tMod = ((elapsedSec % LOOP_PERIOD_SEC) + LOOP_PERIOD_SEC) % LOOP_PERIOD_SEC;
@@ -1998,8 +2879,9 @@ export function renderAnimatedSceneFrame(
   ctx.scale(dpr, dpr);
 
   // 2. Twinkling splash-stars at night (integer cycles over T = 24s)
-  if (bundle.starSprites && bundle.starSprites.length > 0) {
+  if (Array.isArray(bundle.starSprites) && bundle.starSprites.length > 0) {
     bundle.starSprites.forEach((starSprite, idx) => {
+      if (!starSprite || starSprite.width <= 0 || starSprite.height <= 0) return;
       const twinkle = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin((u * 3 + idx * 0.42) * twoPi));
       ctx.save();
       ctx.globalAlpha = twinkle;
@@ -2009,7 +2891,11 @@ export function renderAnimatedSceneFrame(
   }
 
   // 3. Gentle stacked halo breathing (4 cycles per 24s = 6s breathe)
-  if (bundle.sunGlowSprite) {
+  if (
+    bundle.sunGlowSprite &&
+    bundle.sunGlowSprite.width > 0 &&
+    bundle.sunGlowSprite.height > 0
+  ) {
     const pulse = 0.5 + 0.5 * Math.sin(u * twoPi * 4);
     const gx = isHorizon ? w * 0.68 : w * 0.42;
     const sunNorm = Math.max(0, Math.min(1, scene.sunElevation));
@@ -2035,7 +2921,12 @@ export function renderAnimatedSceneFrame(
   }
 
   // 4. Drifting multi-lobed cloud washes (pure drawImage transforms, seamless loop over T = 24s)
-  if (bundle.cloudSprites.length > 0) {
+  if (
+    Array.isArray(bundle.cloudSprites) &&
+    bundle.cloudSprites.length > 0 &&
+    Array.isArray(bundle.cloudBands) &&
+    bundle.cloudBands.length > 0
+  ) {
     const baseOpacity =
       scene.cloud > 0.75 || scene.precipType === 'storm'
         ? 0.82
@@ -2044,7 +2935,7 @@ export function renderAnimatedSceneFrame(
           : 0.62;
     bundle.cloudBands.forEach((band, idx) => {
       const sprite = bundle.cloudSprites[idx];
-      if (!sprite) return;
+      if (!band || !sprite || sprite.width <= 0 || sprite.height <= 0) return;
       const phase = (u * band.cyclesPerLoop + band.phaseOffset) % 1;
       const fade = Math.sin(phase * Math.PI);
       const travelSpan = w + band.w * 0.35;
@@ -2059,20 +2950,32 @@ export function renderAnimatedSceneFrame(
   }
 
   // 5. Vignette subtle ~6 fps single-tree breeze slice
-  if (bundle.treeSwaySheet) {
+  if (
+    bundle.treeSwaySheet &&
+    bundle.treeSwaySheet.width > 0 &&
+    bundle.treeSwaySheet.height > 0
+  ) {
     const swayCyclesPerLoop = scene.wind >= 24 ? 16 : 8;
     const steppedFrame =
       Math.floor(((u * swayCyclesPerLoop) % 1) * SWAY_FRAMES) % SWAY_FRAMES;
     const sx = Math.round(steppedFrame * w * dpr);
     const sw = Math.round(w * dpr);
     const sh = Math.round(h * dpr);
-    ctx.drawImage(bundle.treeSwaySheet, sx, 0, sw, sh, 0, 0, w, h);
+    if (sw > 0 && sh > 0 && sx + sw <= bundle.treeSwaySheet.width) {
+      ctx.drawImage(bundle.treeSwaySheet, sx, 0, sw, sh, 0, 0, w, h);
+    }
   }
 
   // 6. Floating mist ribbons
-  if (bundle.mistSprite) {
-    const mistW = Math.round(w * 0.66);
-    const mistH = isHorizon ? 38 : 22;
+  if (
+    bundle.mistSprite &&
+    bundle.mistSprite.width > 0 &&
+    bundle.mistSprite.height > 0
+  ) {
+    const { width: mistW, height: mistH } = getMistSpriteDimensions(
+      w,
+      isHorizon ? 'horizon' : 'hero'
+    );
     const bands = isHorizon ? 2 : 1;
     for (let i = 0; i < bands; i++) {
       const drift = Math.sin((u * 2 + i * 0.35) * twoPi) * (isHorizon ? 22 : 9);
@@ -2085,7 +2988,11 @@ export function renderAnimatedSceneFrame(
   }
 
   // 7. Seamless tiling rain / snow sheet
-  if (bundle.precipTile) {
+  if (
+    bundle.precipTile &&
+    bundle.precipTile.width > 0 &&
+    bundle.precipTile.height > 0
+  ) {
     const cycles =
       scene.precipType === 'snow'
         ? 4
@@ -2101,7 +3008,11 @@ export function renderAnimatedSceneFrame(
   }
 
   // 8. Storm flash pulse
-  if (bundle.lightningSprite) {
+  if (
+    bundle.lightningSprite &&
+    bundle.lightningSprite.width > 0 &&
+    bundle.lightningSprite.height > 0
+  ) {
     const flashPhase = (u * 4) % 1;
     if (flashPhase > 0.9) {
       const flashAlpha = Math.sin(((flashPhase - 0.9) / 0.1) * Math.PI) * 0.65;
@@ -2113,7 +3024,11 @@ export function renderAnimatedSceneFrame(
   }
 
   // 9. Stepped leaf drift in breezy wide scenes
-  if (bundle.leafSprite) {
+  if (
+    bundle.leafSprite &&
+    bundle.leafSprite.width > 0 &&
+    bundle.leafSprite.height > 0
+  ) {
     const stepTick = Math.floor(tMod * STEP_FPS) / (LOOP_PERIOD_SEC * STEP_FPS);
     const leafCycles = scene.wind >= 24 ? 6 : 3;
     const p = (stepTick * leafCycles) % 1;

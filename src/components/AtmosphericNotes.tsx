@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { calculateAstronomySummary } from '../services/astronomyCalculator';
 import {
   compassDirection,
@@ -47,7 +47,7 @@ interface AtmosphericNotesProps {
   onReverify?: () => void;
 }
 
-export function AtmosphericNotes({
+export const AtmosphericNotes = memo(function AtmosphericNotes({
   current,
   today,
   airQuality = null,
@@ -325,6 +325,37 @@ export function AtmosphericNotes({
         </div>
       </dl>
 
+      {insights?.actionGuidance && (
+        <div
+          aria-label="Konuma özel günlük aksiyon önerileri"
+          className="mt-7 pt-5 border-t border-[var(--rule-pencil)]/50"
+        >
+          <p className="text-xs font-medium text-[var(--ink-umber)]">
+            {insights.actionGuidance.locationActionSummary}
+          </p>
+          <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-x-6 gap-y-3 text-xs">
+            <div>
+              <span className="font-medium text-[var(--ink-walnut)]">Yağış &amp; Korunma</span>
+              <p className="mt-0.5 leading-relaxed text-[var(--ink-pencil)]">
+                {insights.actionGuidance.precipitationTip}
+              </p>
+            </div>
+            <div>
+              <span className="font-medium text-[var(--ink-walnut)]">Rüzgar &amp; Dış Mekan</span>
+              <p className="mt-0.5 leading-relaxed text-[var(--ink-pencil)]">
+                {insights.actionGuidance.windOutdoorTip}
+              </p>
+            </div>
+            <div>
+              <span className="font-medium text-[var(--ink-walnut)]">Giyim Önerisi</span>
+              <p className="mt-0.5 leading-relaxed text-[var(--ink-pencil)]">
+                {insights.actionGuidance.clothingTip}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Unboxed atmosphere, GPS accuracy & freshness provenance strip */}
       <div className="mt-6 pt-4 border-t border-[var(--rule-pencil)]/50 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs tabular-nums text-[var(--ink-pencil)]">
         {telemetryParts.map((part, idx) => (
@@ -431,4 +462,4 @@ export function AtmosphericNotes({
       </div>
     </section>
   );
-}
+});

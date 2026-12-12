@@ -73,7 +73,7 @@ export function VerificationInspectorModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="animate-sheet-enter flex w-full max-w-3xl max-h-[90vh] md:max-h-[84vh] flex-col overflow-hidden rounded-t-[var(--radius-sheet)] md:rounded-[var(--radius-sheet)] border border-[var(--rule-pencil)] bg-[var(--paper-ivory)] text-[var(--ink-umber)] shadow-xl pb-safe">
+      <div className="animate-sheet-enter flex w-full max-w-3xl max-h-[90vh] md:max-h-[84vh] flex-col overflow-hidden rounded-t-[var(--radius-sheet)] md:rounded-[var(--radius-sheet)] border border-[var(--rule-pencil)] bg-[var(--paper-ivory)] text-[var(--ink-umber)] almanac-card-shadow pb-safe">
         <div
           aria-hidden="true"
           className="mx-auto mt-3 mb-1 h-1.5 w-10 shrink-0 rounded-full bg-[var(--rule-pencil)] md:hidden"

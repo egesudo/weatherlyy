@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   CalendarLedgerPenIcon,
   ClockArcPenIcon,
@@ -23,7 +24,7 @@ const NAV_ITEMS: Array<{
   { id: 'details', label: 'Ayrıntılar' },
 ];
 
-export function MobileBottomNav({
+export const MobileBottomNav = memo(function MobileBottomNav({
   activeSection,
   visible,
   onSelectSection,
@@ -33,7 +34,7 @@ export function MobileBottomNav({
   return (
     <nav
       aria-label="Hava durumu bölümleri"
-      className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--rule-pencil)]/85 bg-[var(--paper-ivory)]/94 backdrop-blur-md pb-safe"
+      className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-[var(--rule-pencil)]/85 bg-[var(--paper-ivory)]/94 backdrop-blur-md pb-safe sky-surface-transition"
     >
       <div className="mx-auto grid h-14 max-w-lg grid-cols-4 items-center px-2">
         {NAV_ITEMS.map((item) => {
@@ -83,4 +84,4 @@ export function MobileBottomNav({
       </div>
     </nav>
   );
-}
+});

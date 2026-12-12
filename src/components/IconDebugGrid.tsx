@@ -7,12 +7,16 @@ import {
 import { PaperThemeId, SceneState, TimeOfDayTone } from '../types/weather';
 import { getOklabLightness, resolveScenePalette } from '../watercolor/oklab';
 import {
-  assertCanvasCornersTransparent,
+  BorderAlphaInspection,
+  inspectCanvasBorderAlpha,
   paintForecastStaticLayer,
 } from '../watercolor/watercolorEngine';
 import {
   ALL_WATERCOLOR_CONDITIONS,
   WatercolorCondition,
+  iconCacheKey,
+  quantizeMoonBucket,
+  quantizeSunBucket,
 } from '../watercolor/watercolorTypes';
 import { PaperTextureLayer } from './PaperTextureLayer';
 import { WatercolorHeroIllustration } from './WatercolorCanvasWidgets';
@@ -61,11 +65,22 @@ function derivePaperToneFromElevation(elev: number): TimeOfDayTone {
   return 'day';
 }
 
+interface CellInspectionReport {
+  cellKey: string;
+  cacheKey: string;
+  ok: boolean;
+  checkedPixels: number;
+  getImageDataCalls: number;
+  maxBorderAlpha: number;
+  detail: string;
+}
+
 function DebugSpriteCell({
   condition,
   isDay,
   paperTone,
   sunElevation,
+  moonPhase,
   size,
   onAssertResult,
 }: {
@@ -73,10 +88,12 @@ function DebugSpriteCell({
   isDay: boolean;
   paperTone: TimeOfDayTone;
   sunElevation: number;
+  moonPhase: number;
   size: number;
-  onAssertResult: (cellKey: string, ok: boolean, detail: string) => void;
+  onAssertResult: (report: CellInspectionReport) => void;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const [borderStatus, setBorderStatus] = useState<BorderAlphaInspection | null>(null);
 
   useEffect(() => {
     const canvas = ref.current;
@@ -102,24 +119,36 @@ function DebugSpriteCell({
       condition,
       isDay,
       paperTone,
-      0.2,
+      moonPhase,
       effectiveSun,
       size
     );
     ctx.restore();
 
     const cellKey = `${condition}:${isDay ? 'day' : 'night'}:${size}`;
-    try {
-      assertCanvasCornersTransparent(canvas, cellKey);
-      onAssertResult(cellKey, true, '');
-    } catch (err) {
-      onAssertResult(
-        cellKey,
-        false,
-        err instanceof Error ? err.message : 'Corner alpha non-zero'
-      );
-    }
-  }, [condition, isDay, paperTone, sunElevation, size, onAssertResult]);
+    const cacheKey = iconCacheKey(
+      condition,
+      isDay,
+      paperTone,
+      quantizeSunBucket(effectiveSun),
+      size,
+      quantizeMoonBucket(moonPhase)
+    );
+    const inspection = inspectCanvasBorderAlpha(canvas);
+    setBorderStatus(inspection);
+
+    onAssertResult({
+      cellKey,
+      cacheKey,
+      ok: inspection.ok,
+      checkedPixels: inspection.checkedPixels,
+      getImageDataCalls: inspection.getImageDataCalls,
+      maxBorderAlpha: inspection.maxBorderAlpha,
+      detail: inspection.firstViolation
+        ? `${cellKey} (${inspection.firstViolation.x},${inspection.firstViolation.y}) α=${inspection.firstViolation.alpha}`
+        : '',
+    });
+  }, [condition, isDay, paperTone, sunElevation, moonPhase, size, onAssertResult]);
 
   return (
     <div className="flex flex-col items-center gap-1">
@@ -129,6 +158,16 @@ function DebugSpriteCell({
         aria-label={`${condition} ${isDay ? 'gündüz' : 'gece'} ${size}px`}
       />
       <span className="text-[11px] tabular-nums text-[var(--ink-pencil)]">{size}px</span>
+      {borderStatus && (
+        <span
+          className={`text-[10px] font-mono tabular-nums ${
+            borderStatus.ok ? 'text-[var(--ink-pencil)]' : 'text-[var(--ink-accent)] font-semibold'
+          }`}
+          title={`Tam kenarlık: ${borderStatus.checkedPixels} px, ${borderStatus.getImageDataCalls} getImageData`}
+        >
+          {borderStatus.ok ? `α=0 (${borderStatus.checkedPixels}px)` : `α=${borderStatus.maxBorderAlpha}`}
+        </span>
+      )}
     </div>
   );
 }
@@ -142,7 +181,7 @@ export function IconDebugGrid({ onExit }: IconDebugGridProps) {
   const [sunElevation, setSunElevation] = useState<number>(-0.45);
   const [moonPresetIdx, setMoonPresetIdx] = useState<number>(1);
   const [cellResults, setCellResults] = useState<
-    Record<string, { ok: boolean; detail: string }>
+    Record<string, CellInspectionReport>
   >({});
 
   const locationTone = useMemo(
@@ -185,26 +224,40 @@ export function IconDebugGrid({ onExit }: IconDebugGridProps) {
   );
 
   const handleAssertResult = useCallback(
-    (cellKey: string, ok: boolean, detail: string) => {
+    (report: CellInspectionReport) => {
       setCellResults((prev) => {
-        const existing = prev[cellKey];
-        if (existing && existing.ok === ok && existing.detail === detail) {
+        const existing = prev[report.cellKey];
+        if (
+          existing &&
+          existing.cacheKey === report.cacheKey &&
+          existing.ok === report.ok &&
+          existing.checkedPixels === report.checkedPixels &&
+          existing.maxBorderAlpha === report.maxBorderAlpha
+        ) {
           return prev;
         }
-        return { ...prev, [cellKey]: { ok, detail } };
+        return { ...prev, [report.cellKey]: report };
       });
     },
     []
   );
 
-  const { passCount, failures } = useMemo(() => {
+  const { passCount, failures, renderedCount, uniqueKeyCount } = useMemo(() => {
     let passed = 0;
     const failed: string[] = [];
-    for (const entry of Object.values(cellResults)) {
+    const uniqueKeys = new Set<string>();
+    const entries = Object.values(cellResults);
+    for (const entry of entries) {
+      uniqueKeys.add(entry.cacheKey);
       if (entry.ok) passed += 1;
       else if (entry.detail) failed.push(entry.detail);
     }
-    return { passCount: passed, failures: failed };
+    return {
+      passCount: passed,
+      failures: failed,
+      renderedCount: entries.length,
+      uniqueKeyCount: uniqueKeys.size,
+    };
   }, [cellResults]);
 
   const hierarchyChecks = useMemo(() => {
@@ -247,9 +300,13 @@ export function IconDebugGrid({ onExit }: IconDebugGridProps) {
             </h1>
             <p className="mt-1.5 flex flex-wrap items-center gap-x-2 text-xs text-[var(--ink-walnut)]">
               <span className="tabular-nums">
-                Köşe alfa (alpha === 0): {passCount} geçti · {failures.length} hata
+                Tam kenarlık alfa (α === 0): {passCount}/{renderedCount} geçti · {failures.length} hata
               </span>
               {failures.length > 0 && <span>({failures[0]})</span>}
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                Anahtarlar: {uniqueKeyCount} benzersiz / {renderedCount} simge
+              </span>
               <span aria-hidden="true">·</span>
               <span>
                 Kağıt paleti: {activeThemeOption.label} ({activeThemeOption.previewBg})
@@ -454,6 +511,7 @@ export function IconDebugGrid({ onExit }: IconDebugGridProps) {
                           isDay={isDay}
                           paperTone={activeTone}
                           sunElevation={sunElevation}
+                          moonPhase={moonPreset.phase}
                           size={sz}
                           onAssertResult={handleAssertResult}
                         />

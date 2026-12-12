@@ -25,6 +25,12 @@ interface CachedModelPair {
 }
 
 const crossModelMemoryCache = new Map<string, CachedModelPair>();
+const inFlightCrossModelRequests = new Map<string, Promise<ModelObservation[]>>();
+
+export function resetCrossModelCacheForTests(): void {
+  crossModelMemoryCache.clear();
+  inFlightCrossModelRequests.clear();
+}
 
 function finiteOrNull(val: unknown): number | null {
   return typeof val === 'number' && Number.isFinite(val) ? val : null;
@@ -36,9 +42,10 @@ async function fetchSingleModelSnapshot(
   authority: string,
   latitude: number,
   longitude: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deps?: { fetchImpl?: typeof fetch; timeoutMs?: number }
 ): Promise<ModelObservation> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (typeof navigator !== 'undefined' && !navigator.onLine && !deps?.fetchImpl) {
     return {
       modelId,
       modelLabel,
@@ -83,15 +90,17 @@ async function fetchSingleModelSnapshot(
   const onExternalAbort = () => controller.abort();
   signal?.addEventListener('abort', onExternalAbort, { once: true });
 
+  const timeoutMs = deps?.timeoutMs ?? CROSS_MODEL_TIMEOUT_MS;
+  const fetchFn = deps?.fetchImpl ?? fetch;
   let timedOut = false;
   const timer = globalThis.setTimeout(() => {
     timedOut = true;
     controller.abort();
-  }, CROSS_MODEL_TIMEOUT_MS);
+  }, timeoutMs);
 
   const startedAt = Date.now();
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetchFn(url, { signal: controller.signal });
     globalThis.clearTimeout(timer);
     signal?.removeEventListener('abort', onExternalAbort);
 
@@ -214,53 +223,85 @@ async function fetchSingleModelSnapshot(
 export async function fetchCrossModelObservations(
   latitude: number,
   longitude: number,
-  options?: { signal?: AbortSignal; forceRefresh?: boolean }
+  options?: {
+    signal?: AbortSignal;
+    forceRefresh?: boolean;
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+  }
 ): Promise<ModelObservation[]> {
   const key = `${latitude.toFixed(2)},${longitude.toFixed(2)}`;
   const cached = crossModelMemoryCache.get(key);
   if (
     !options?.forceRefresh &&
+    !options?.fetchImpl &&
     cached &&
     Date.now() - cached.fetchedAtMs < CACHE_FRESH_MS
   ) {
     return cached.models;
   }
 
-  const [ecmwf, dwd] = await Promise.all([
-    fetchSingleModelSnapshot(
-      'ecmwf_ifs025',
-      'ECMWF IFS (0.25°)',
-      'Avrupa Orta Vadeli Hava Tahminleri Merkezi',
-      latitude,
-      longitude,
-      options?.signal
-    ),
-    fetchSingleModelSnapshot(
-      'icon_seamless',
-      'DWD ICON Seamless',
-      'Alman Meteoroloji Servisi (DWD)',
-      latitude,
-      longitude,
-      options?.signal
-    ),
-  ]);
-
-  const models = [ecmwf, dwd];
-  if (ecmwf.status === 'ok' || dwd.status === 'ok') {
-    crossModelMemoryCache.set(key, {
-      key,
-      fetchedAtMs: Date.now(),
-      models,
-    });
+  const canDedupe = !options?.forceRefresh && !options?.signal;
+  const inFlight = canDedupe ? inFlightCrossModelRequests.get(key) : undefined;
+  if (inFlight) {
+    return inFlight;
   }
 
-  logDiagnostic(
-    'weather',
-    ecmwf.status === 'ok' && dwd.status === 'ok' ? 'info' : 'warn',
-    `Çapraz model doğrulaması: ECMWF (${ecmwf.status}${ecmwf.temperatureC !== null ? ` ${ecmwf.temperatureC}°` : ''}), DWD ICON (${dwd.status}${dwd.temperatureC !== null ? ` ${dwd.temperatureC}°` : ''})`
-  );
+  const deps =
+    options?.fetchImpl || options?.timeoutMs
+      ? { fetchImpl: options.fetchImpl, timeoutMs: options.timeoutMs }
+      : undefined;
 
-  return models;
+  const task = (async () => {
+    const [ecmwf, dwd] = await Promise.all([
+      fetchSingleModelSnapshot(
+        'ecmwf_ifs025',
+        'ECMWF IFS (0.25°)',
+        'Avrupa Orta Vadeli Hava Tahminleri Merkezi',
+        latitude,
+        longitude,
+        options?.signal,
+        deps
+      ),
+      fetchSingleModelSnapshot(
+        'icon_seamless',
+        'DWD ICON Seamless',
+        'Alman Meteoroloji Servisi (DWD)',
+        latitude,
+        longitude,
+        options?.signal,
+        deps
+      ),
+    ]);
+
+    const models = [ecmwf, dwd];
+    if ((ecmwf.status === 'ok' || dwd.status === 'ok') && !options?.fetchImpl) {
+      crossModelMemoryCache.set(key, {
+        key,
+        fetchedAtMs: Date.now(),
+        models,
+      });
+    }
+
+    logDiagnostic(
+      'weather',
+      ecmwf.status === 'ok' && dwd.status === 'ok' ? 'info' : 'warn',
+      `Çapraz model doğrulaması: ECMWF (${ecmwf.status}${ecmwf.temperatureC !== null ? ` ${ecmwf.temperatureC}°` : ''}), DWD ICON (${dwd.status}${dwd.temperatureC !== null ? ` ${dwd.temperatureC}°` : ''})`
+    );
+
+    return models;
+  })();
+
+  if (canDedupe) {
+    inFlightCrossModelRequests.set(key, task);
+  }
+  try {
+    return await task;
+  } finally {
+    if (canDedupe && inFlightCrossModelRequests.get(key) === task) {
+      inFlightCrossModelRequests.delete(key);
+    }
+  }
 }
 
 export interface AuditContext {
@@ -278,10 +319,29 @@ export interface AuditContext {
 }
 
 export function buildPrimaryModelObservation(bundle: WeatherBundle): ModelObservation {
+  const modelMeta =
+    bundle.source === 'wttr.in'
+      ? {
+          modelId: 'wttr_in' as const,
+          modelLabel: 'wttr.in (Yedek Akış)',
+          authority: 'wttr.in İkincil Ücretsiz Akış',
+        }
+      : bundle.source === 'Open-Meteo ECMWF'
+        ? {
+            modelId: 'ecmwf_ifs025' as const,
+            modelLabel: 'Open-Meteo ECMWF (0.25°)',
+            authority: 'Open-Meteo ECMWF Yedek Akış',
+          }
+        : {
+            modelId: 'open_meteo_best' as const,
+            modelLabel: 'Open-Meteo Best Match',
+            authority: 'Open-Meteo Birincil Akış',
+          };
+
   return {
-    modelId: 'open_meteo_best',
-    modelLabel: 'Open-Meteo Best Match',
-    authority: 'Open-Meteo Birincil Akış',
+    modelId: modelMeta.modelId,
+    modelLabel: modelMeta.modelLabel,
+    authority: modelMeta.authority,
     status: 'ok',
     latencyMs: bundle.transferLatencyMs ?? null,
     temperatureC: bundle.current.temperature,
@@ -344,6 +404,17 @@ export function auditWeatherBundle(
 
   const invariants: PhysicalInvariantCheck[] = [];
   const discrepancies: DiscrepancyNotice[] = [];
+
+  if (bundle.usedFallback) {
+    discrepancies.push({
+      id: 'fallback-provider-active',
+      severity: 'warn',
+      title: `Yedek hava durumu kaynağı aktif (${bundle.source})`,
+      detail:
+        bundle.fallbackReason ??
+        'Birincil akış yanıt vermediği için yedek ücretsiz servis üzerinden veri sağlandı.',
+    });
+  }
 
   // 1. GPS & Grid Alignment Invariant
   if (gridOffsetKm > GRID_OFFSET_FAIL_KM) {

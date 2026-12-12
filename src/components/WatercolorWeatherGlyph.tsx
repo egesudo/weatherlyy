@@ -1,5 +1,6 @@
 import { describeSky } from '../services/weatherLogicEngine';
 import { SceneState, TimeOfDayTone } from '../types/weather';
+import { PaintPriority } from '../watercolor/paintQueue';
 import { WatercolorForecastCanvas } from './WatercolorCanvasWidgets';
 
 interface GlyphProps {
@@ -13,6 +14,7 @@ interface GlyphProps {
   label?: string;
   size?: 'sm' | 'md' | 'lg' | number;
   className?: string;
+  priority?: PaintPriority;
 }
 
 const SIZE_MAP = {
@@ -32,6 +34,7 @@ export function WatercolorWeatherGlyph({
   label,
   size = 'md',
   className = '',
+  priority,
 }: GlyphProps) {
   const px = typeof size === 'number' ? size : SIZE_MAP[size];
   const resolved = scene
@@ -52,6 +55,7 @@ export function WatercolorWeatherGlyph({
       size={px}
       label={label ?? resolved.label}
       className={className}
+      priority={priority}
     />
   );
 }

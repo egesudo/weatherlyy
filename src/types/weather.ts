@@ -55,13 +55,13 @@ export interface ReverseGeocodeResult {
   district?: string;
   locality?: string;
   displayName: string;
-  provider: 'BigDataCloud';
+  provider: 'BigDataCloud' | 'Open-Meteo Geocoding';
 }
 
 export interface DiagnosticLogEntry {
   id: string;
   timestampMs: number;
-  category: 'permission' | 'gps' | 'geocode' | 'weather' | 'watch' | 'pwa';
+  category: 'permission' | 'gps' | 'geocode' | 'weather' | 'watch' | 'pwa' | 'art' | 'runtime';
   level: 'info' | 'warn' | 'error';
   message: string;
   details?: string;
@@ -177,9 +177,18 @@ export interface AirQualitySummary {
   fetchedAt: number;
 }
 
+export type WeatherSourceId = 'Open-Meteo' | 'Open-Meteo ECMWF' | 'wttr.in';
+
+export interface ActionGuidance {
+  clothingTip: string;
+  precipitationTip: string;
+  windOutdoorTip: string;
+  locationActionSummary: string;
+}
+
 export interface WeatherBundle {
   place: SavedPlace;
-  source: 'Open-Meteo';
+  source: WeatherSourceId;
   requestedLatitude: number;
   requestedLongitude: number;
   providerLatitude: number;
@@ -196,6 +205,8 @@ export interface WeatherBundle {
   fetchedAt: number;
   transferLatencyMs?: number;
   isStale?: boolean;
+  usedFallback?: boolean;
+  fallbackReason?: string;
 }
 
 export interface AtmosphereTheme {
@@ -212,7 +223,7 @@ export type VerificationVerdict = 'verified' | 'warning' | 'degraded' | 'stale';
 export type TransferChannelStatus = 'ok' | 'partial' | 'error' | 'offline';
 
 export interface ModelObservation {
-  modelId: 'open_meteo_best' | 'ecmwf_ifs025' | 'icon_seamless';
+  modelId: 'open_meteo_best' | 'ecmwf_ifs025' | 'icon_seamless' | 'wttr_in';
   modelLabel: string;
   authority: string;
   status: TransferChannelStatus;

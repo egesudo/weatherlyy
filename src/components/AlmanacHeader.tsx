@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { convertTemp } from '../services/weatherApi';
 import { PaperThemeId, SavedPlace, TemperatureUnit, TimeOfDayTone } from '../types/weather';
 import { PaperPalettePopover } from './PaperPalettePopover';
@@ -18,9 +19,10 @@ interface AlmanacHeaderProps {
   onOpenSearch: () => void;
   onToggleUnit: () => void;
   onChangePaperTheme: (themeId: PaperThemeId) => void;
+  onPaletteOpenChange?: (open: boolean) => void;
 }
 
-export function AlmanacHeader({
+export const AlmanacHeader = memo(function AlmanacHeader({
   savedPlaces,
   activePlaceId,
   savedTemps,
@@ -34,9 +36,10 @@ export function AlmanacHeader({
   onOpenSearch,
   onToggleUnit,
   onChangePaperTheme,
+  onPaletteOpenChange,
 }: AlmanacHeaderProps) {
   return (
-    <header className="sticky top-0 z-30 w-full bg-[var(--paper-ivory)]/92 backdrop-blur-md pt-safe md:relative md:bg-transparent md:backdrop-blur-none md:pt-0">
+    <header className="sticky top-0 z-30 w-full bg-[var(--paper-ivory)]/92 backdrop-blur-md pt-safe md:relative md:bg-transparent md:backdrop-blur-none md:pt-0 sky-surface-transition">
       <div className="mx-auto flex h-12 md:h-auto max-w-5xl items-center justify-between gap-3 sm:gap-8 px-4 md:px-8 md:py-4">
         {/* Zone 1: Single-line editorial wordmark */}
         <a
@@ -135,6 +138,7 @@ export function AlmanacHeader({
             paperTheme={paperTheme}
             locationTone={locationTone}
             onChangePaperTheme={onChangePaperTheme}
+            onOpenChange={onPaletteOpenChange}
           />
 
           <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[var(--rule-pencil)]" />
@@ -172,4 +176,4 @@ export function AlmanacHeader({
       </div>
     </header>
   );
-}
+});

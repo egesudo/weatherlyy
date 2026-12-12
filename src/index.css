@@ -190,7 +190,7 @@
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
     scroll-behavior: smooth;
-    transition: background-color 420ms ease, color 420ms ease;
+    transition: background-color 600ms, color 600ms, border-color 600ms;
   }
 
   body {
@@ -199,13 +199,26 @@
     background-color: var(--paper-ivory);
     color: var(--ink-umber);
     overflow-x: hidden;
-    transition: background-color 420ms ease, color 420ms ease;
+    transition: background-color 600ms, color 600ms, border-color 600ms;
   }
 
   ::selection {
     background-color: var(--selection-wash);
     color: var(--ink-umber);
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  [role='slider']:focus-visible {
+    outline: 2px solid var(--ink-sky);
+    outline-offset: 2px;
+  }
+}
+
+.sky-surface-transition {
+  transition: background-color 600ms, color 600ms, border-color 600ms;
 }
 
 /* PWA Standalone Safe-Area Padding Utilities */
@@ -400,10 +413,19 @@
   background: linear-gradient(
     90deg,
     transparent 0%,
-    var(--rule-fade) 18%,
-    var(--rule-fade) 82%,
+    rgba(var(--window-tint-rgb, 90, 78, 67), 0.14) 12%,
+    var(--rule-fade) 24%,
+    var(--rule-fade) 76%,
+    rgba(var(--window-tint-rgb, 90, 78, 67), 0.14) 88%,
     transparent 100%
   );
+}
+
+/* Subtle window-tinted card shadow (capped alpha <= 0.18, zero filter/backdrop-filter/shadow transition) */
+.almanac-card-shadow {
+  box-shadow:
+    0 12px 28px -8px rgba(var(--window-tint-rgb, 47, 39, 33), 0.16),
+    0 3px 10px -3px rgba(var(--window-tint-rgb, 47, 39, 33), 0.1);
 }
 
 /* Soft irregular paper-edge masks for watercolor illustrations */
@@ -487,6 +509,31 @@
   animation: watercolorDrift 18s ease-in-out infinite;
 }
 
+/* Compositor-only weather icon & condition label transitions */
+.watercolor-icon-transition {
+  transition: opacity 180ms var(--ease-pigment), transform 180ms var(--ease-pigment);
+}
+
+.watercolor-icon-transition[data-settling='true'] {
+  opacity: 0.56;
+  transform: scale(0.95) translate3d(0, 2px, 0);
+}
+
+@keyframes conditionSettle {
+  from {
+    opacity: 0.62;
+    transform: translate3d(0, 3px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-condition-settle {
+  animation: conditionSettle 180ms var(--ease-pigment) both;
+}
+
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
@@ -499,9 +546,22 @@
   html {
     scroll-behavior: auto;
   }
+  html,
+  body,
+  .sky-surface-transition,
+  .pigment-underline::after,
+  .scrub-rail-thumb,
+  .watercolor-icon-transition {
+    transition: none;
+  }
+  .watercolor-icon-transition[data-settling='true'] {
+    opacity: 1;
+    transform: none;
+  }
   .animate-wash-drift,
   .wash-skeleton,
-  .animate-sheet-enter {
+  .animate-sheet-enter,
+  .animate-condition-settle {
     animation: none;
   }
 }

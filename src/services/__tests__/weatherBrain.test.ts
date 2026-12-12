@@ -35,6 +35,12 @@ import {
   parseIpWhoisPayload,
   requestRealGpsPosition,
 } from '../geolocationService';
+import { FLAGS, parseFlagsFromSearch } from '../../config/flags';
+import { createTicker } from '../../watercolor/ticker';
+import {
+  createSceneBundleLruStore,
+  estimateBundleBytes,
+} from '../../watercolor/watercolorEngine';
 
 function makeHourly(
   count: number,
@@ -881,6 +887,172 @@ test('auditWeatherBundle preserves honest IP provenance when locationSource is i
   assert.equal(report.gpsSummary.locationSource, 'ip');
   assert.equal(report.gpsSummary.isGeolocated, false);
   assert.equal(report.gpsSummary.accuracyMeters, null);
+});
+
+test('FLAGS parses ?flags=... once into a frozen read-only config object', () => {
+  assert.deepEqual(FLAGS, {
+    themeV2: true,
+    ambientV2: true,
+    scrubV2: true,
+    artV2: true,
+  });
+  assert.equal(Object.isFrozen(FLAGS), true);
+
+  const parsed = parseFlagsFromSearch('?flags=-scrubV2,-artV2,unknownFlag');
+  assert.deepEqual(parsed, {
+    themeV2: true,
+    ambientV2: true,
+    scrubV2: false,
+    artV2: false,
+  });
+  assert.equal(Object.isFrozen(parsed), true);
+  assert.throws(() => {
+    (parsed as unknown as { themeV2: boolean }).themeV2 = false;
+  }, TypeError);
+});
+
+test('shared animation ticker runs at most 1 rAF loop, caps per-subscriber FPS, and pauses on hidden/offscreen', () => {
+  let nowMs = 0;
+  let hidden = false;
+  let nextId = 1;
+  const scheduled = new Map<number, FrameRequestCallback>();
+  let totalScheduled = 0;
+
+  const ticker = createTicker({
+    now: () => nowMs,
+    isHidden: () => hidden,
+    requestAnimationFrame: (cb) => {
+      totalScheduled += 1;
+      const id = nextId++;
+      scheduled.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      scheduled.delete(id);
+    },
+  });
+
+  const heroCalls: number[] = [];
+  const vignetteCalls: number[] = [];
+  const heroFn = (elapsed: number) => heroCalls.push(elapsed);
+  const vignetteFn = (elapsed: number) => vignetteCalls.push(elapsed);
+
+  const unsubHero = ticker.subscribe(heroFn, { maxFps: 30 });
+  const unsubVignette = ticker.subscribe(vignetteFn, { maxFps: 24 });
+
+  // Only ONE rAF loop active regardless of subscriber count
+  assert.equal(scheduled.size, 1);
+  assert.equal(ticker.getStats().rafLoops, 1);
+  assert.equal(ticker.getStats().activeSubscribers, 2);
+
+  // Step 1200ms at ~60Hz (16.666ms per tick)
+  for (let i = 0; i < 72; i++) {
+    nowMs += 1000 / 60;
+    const batch = Array.from(scheduled.entries());
+    scheduled.clear();
+    assert.ok(batch.length <= 1, 'Expected at most 1 queued rAF callback per frame');
+    for (const [, cb] of batch) cb(nowMs);
+  }
+
+  // At 60Hz (16.67ms), 30fps emits every 2nd tick (~36 calls) and 24fps emits every 3rd tick (~24 calls, <= 24fps cap)
+  assert.ok(heroCalls.length >= 34 && heroCalls.length <= 38, `heroCalls=${heroCalls.length}`);
+  assert.ok(
+    vignetteCalls.length >= 22 &&
+      vignetteCalls.length <= 31 &&
+      vignetteCalls.length < heroCalls.length,
+    `vignetteCalls=${vignetteCalls.length}, heroCalls=${heroCalls.length}`
+  );
+  assert.equal(ticker.getStats().rafLoops, 1);
+
+  // Offscreen pause for both stops the rAF loop completely
+  ticker.setSubscriberPaused(heroFn, true);
+  assert.equal(ticker.getStats().rafLoops, 1);
+  ticker.setSubscriberPaused(vignetteFn, true);
+  assert.equal(ticker.getStats().rafLoops, 0);
+  assert.equal(scheduled.size, 0);
+
+  // Resuming preserves accumulated elapsed time rather than jumping ahead while paused
+  nowMs += 5000;
+  ticker.setSubscriberPaused(heroFn, false);
+  assert.equal(ticker.getStats().rafLoops, 1);
+  const prevElapsed = heroCalls[heroCalls.length - 1];
+  const resumeBatch = Array.from(scheduled.entries());
+  scheduled.clear();
+  for (const [, cb] of resumeBatch) cb(nowMs);
+  assert.ok(
+    Math.abs(heroCalls[heroCalls.length - 1] - prevElapsed) < 0.1,
+    'Resumed elapsedSec should continue from frozen value without paused gap'
+  );
+
+  unsubHero();
+  unsubVignette();
+  assert.equal(ticker.getStats().rafLoops, 0);
+  assert.ok(totalScheduled > 1);
+});
+
+test('sceneBundleCache true LRU re-inserts on hit and evicts oldest entries past 24 MB budget', () => {
+  const makeMockBundle = (id: string, pxWidth: number, pxHeight: number): SceneSpriteBundle => ({
+    key: id,
+    dpr: 2,
+    width: pxWidth / 2,
+    height: pxHeight / 2,
+    variant: 'horizon',
+    condition: 'clear',
+    staticBase: { width: pxWidth, height: pxHeight } as unknown as HTMLCanvasElement,
+    treeSwaySheet: null,
+    sunGlowSprite: null,
+    cloudSprites: [],
+    cloudBands: [],
+    mistSprite: null,
+    precipTile: null,
+    lightningSprite: null,
+    leafSprite: null,
+  });
+
+  // 2000 x 1250 x 4 = 10,000,000 bytes (~9.54 MB) per bundle
+  const b1 = makeMockBundle('b1', 2000, 1250);
+  const b2 = makeMockBundle('b2', 2000, 1250);
+  const b3 = makeMockBundle('b3', 2000, 1250);
+  assert.equal(estimateBundleBytes(b1), 10_000_000);
+
+  const lru = createSceneBundleLruStore(24 * 1024 * 1024);
+  lru.set('b1', b1);
+  lru.set('b2', b2);
+  assert.deepEqual(lru.keys(), ['b1', 'b2']);
+
+  // Hit on 'b1' re-inserts it at MRU end so 'b2' becomes oldest
+  assert.equal(lru.get('b1'), b1);
+  assert.deepEqual(lru.keys(), ['b2', 'b1']);
+
+  // Adding 'b3' (total 30M > ~25.16M) evicts 'b2' and keeps 'b1' + 'b3'
+  lru.set('b3', b3);
+  assert.deepEqual(lru.keys(), ['b1', 'b3']);
+  assert.ok(lru.stats().bytes <= 24 * 1024 * 1024);
+});
+
+test('performance safety-net contracts: React.memo wrappers, flicker guards, and no raw rAF in components', () => {
+  const rootDir = path.resolve(process.cwd());
+  for (const file of [
+    'src/components/HourlySkyArc.tsx',
+    'src/components/SevenDayLedger.tsx',
+    'src/components/AtmosphericNotes.tsx',
+    'src/components/AlmanacHeader.tsx',
+    'src/components/SourceIntegrityCard.tsx',
+    'src/components/MobileBottomNav.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(rootDir, file), 'utf8');
+    assert.match(src, /\bmemo\(/, `Expected React.memo wrapper in ${file}`);
+  }
+
+  for (const file of [
+    'src/components/WatercolorSkyStage.tsx',
+    'src/components/WatercolorCanvasWidgets.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(rootDir, file), 'utf8');
+    assert.doesNotMatch(src, /requestAnimationFrame/, `${file} must use shared ticker`);
+    assert.match(src, /if \(canvas\.width !== targetW\)/, `${file} must guard canvas.width`);
+    assert.match(src, /quantizeSceneCacheKey/, `${file} must key effects on quantizeSceneCacheKey`);
+  }
 });
 
 

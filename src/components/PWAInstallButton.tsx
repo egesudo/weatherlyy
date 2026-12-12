@@ -86,7 +86,7 @@ export function PWAInstallButton({ variant = 'footer' }: PWAInstallButtonProps) 
               if (e.target === e.currentTarget) setShowIOSGuide(false);
             }}
           >
-            <div className="animate-sheet-enter w-full md:max-w-sm rounded-t-[var(--radius-sheet)] md:rounded-[var(--radius-sheet)] border border-[var(--rule-pencil)] bg-[var(--paper-ivory)] px-6 pt-3 pb-6 pb-safe text-left shadow-xl">
+            <div className="animate-sheet-enter w-full md:max-w-sm rounded-t-[var(--radius-sheet)] md:rounded-[var(--radius-sheet)] border border-[var(--rule-pencil)] bg-[var(--paper-ivory)] px-6 pt-3 pb-6 pb-safe text-left almanac-card-shadow">
               <div
                 aria-hidden="true"
                 className="mx-auto mb-3 h-1.5 w-10 rounded-full bg-[var(--rule-pencil)] md:hidden"

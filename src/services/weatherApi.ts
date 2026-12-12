@@ -8,6 +8,7 @@ import {
   TemperatureUnit,
   WeatherArchetype,
   WeatherBundle,
+  WeatherSourceId,
 } from '../types/weather';
 
 import { logDiagnostic } from './geolocationService';
@@ -18,7 +19,23 @@ const UNIT_PREF_KEY = 'alder_sky_unit_v1';
 const WEATHER_CACHE_KEY = 'alder_sky_weather_cache_v4';
 
 export const CACHE_FRESH_MS = 12 * 60 * 1000; // 12 dakika TTL
+export const DATA_STALE_HIDE_HOURS = 3;
+export const DATA_STALE_HIDE_MS = DATA_STALE_HIDE_HOURS * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 8000; // İstek başına 8 saniye
+
+export function isWeatherDataOlderThanStaleLimit(
+  fetchedAtMs: number | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (
+    typeof fetchedAtMs !== 'number' ||
+    !Number.isFinite(fetchedAtMs) ||
+    fetchedAtMs <= 0
+  ) {
+    return false;
+  }
+  return nowMs - fetchedAtMs > DATA_STALE_HIDE_MS;
+}
 
 export function europeanAqiLabel(aqi: number | null): string {
   if (aqi === null) return 'Veri yok';
@@ -32,6 +49,73 @@ export function europeanAqiLabel(aqi: number | null): string {
 
 /* ---------- Safe Number & Validation Helpers ---------- */
 
+export class HttpFetchError extends Error {
+  status: number;
+  retryable: boolean;
+
+  constructor(message: string, status: number, retryable: boolean) {
+    super(message);
+    this.name = 'HttpFetchError';
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+
+export type EndpointKey =
+  | 'open-meteo-forecast'
+  | 'open-meteo-ecmwf'
+  | 'wttr-in'
+  | 'open-meteo-aqi';
+
+const CIRCUIT_COOLDOWN_MS = 60_000;
+const endpointCooldownUntil = new Map<EndpointKey, number>();
+
+export function isEndpointCoolingDown(key: EndpointKey, nowMs = Date.now()): boolean {
+  const until = endpointCooldownUntil.get(key);
+  if (!until) return false;
+  if (nowMs >= until) {
+    endpointCooldownUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function markEndpointFailure(key: EndpointKey, nowMs = Date.now()): void {
+  endpointCooldownUntil.set(key, nowMs + CIRCUIT_COOLDOWN_MS);
+}
+
+export function markEndpointSuccess(key: EndpointKey): void {
+  endpointCooldownUntil.delete(key);
+}
+
+export function resetEndpointHealth(): void {
+  endpointCooldownUntil.clear();
+}
+
+export function getEndpointHealthSnapshot(
+  nowMs = Date.now()
+): Record<EndpointKey, 'healthy' | 'cooldown'> {
+  return {
+    'open-meteo-forecast': isEndpointCoolingDown('open-meteo-forecast', nowMs)
+      ? 'cooldown'
+      : 'healthy',
+    'open-meteo-ecmwf': isEndpointCoolingDown('open-meteo-ecmwf', nowMs)
+      ? 'cooldown'
+      : 'healthy',
+    'wttr-in': isEndpointCoolingDown('wttr-in', nowMs) ? 'cooldown' : 'healthy',
+    'open-meteo-aqi': isEndpointCoolingDown('open-meteo-aqi', nowMs)
+      ? 'cooldown'
+      : 'healthy',
+  };
+}
+
+export interface WeatherFetchDeps {
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  retryDelayMs?: number;
+  bypassCircuitBreaker?: boolean;
+}
+
 function toFiniteNumber(val: unknown): number | null {
   if (typeof val === 'number' && Number.isFinite(val)) return val;
   if (typeof val === 'string' && val.trim() !== '') {
@@ -44,7 +128,7 @@ function toFiniteNumber(val: unknown): number | null {
 function requireFiniteNumber(val: unknown, fieldName: string): number {
   const num = toFiniteNumber(val);
   if (num === null) {
-    throw new Error(`Missing or invalid "${fieldName}" in weather response.`);
+    throw new HttpFetchError(`Missing or invalid "${fieldName}" in weather response.`, 422, false);
   }
   return num;
 }
@@ -69,8 +153,12 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 async function fetchJsonWithTimeoutAndRetry(
   url: string,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  deps?: WeatherFetchDeps
 ): Promise<Record<string, unknown>> {
+  const fetchFn = deps?.fetchImpl ?? fetch;
+  const timeoutMs = deps?.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const baseRetryDelay = deps?.retryDelayMs ?? 320;
   let lastError: unknown = null;
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -86,19 +174,23 @@ async function fetchJsonWithTimeoutAndRetry(
     const timeoutId = globalThis.setTimeout(() => {
       timedOut = true;
       attemptController.abort();
-    }, REQUEST_TIMEOUT_MS);
+    }, timeoutMs);
 
     try {
-      const response = await fetch(url, { signal: attemptController.signal });
+      const response = await fetchFn(url, { signal: attemptController.signal });
       globalThis.clearTimeout(timeoutId);
       externalSignal?.removeEventListener('abort', onExternalAbort);
 
       if (!response.ok) {
         const retryableStatus = response.status >= 500 || response.status === 429;
-        const err = new Error(`Weather request failed (${response.status}).`);
+        const err = new HttpFetchError(
+          `Weather request failed (${response.status}).`,
+          response.status,
+          retryableStatus
+        );
         if (retryableStatus && attempt === 0) {
           lastError = err;
-          await sleep(450, externalSignal);
+          await sleep(baseRetryDelay, externalSignal);
           continue;
         }
         throw err;
@@ -106,7 +198,7 @@ async function fetchJsonWithTimeoutAndRetry(
 
       const json = (await response.json()) as unknown;
       if (!json || typeof json !== 'object') {
-        throw new Error('Unexpected response shape from weather service.');
+        throw new HttpFetchError('Unexpected response shape from weather service.', 422, false);
       }
       return json as Record<string, unknown>;
     } catch (err) {
@@ -117,12 +209,16 @@ async function fetchJsonWithTimeoutAndRetry(
         throw new DOMException('Aborted', 'AbortError');
       }
 
+      if (err instanceof HttpFetchError && !err.retryable) {
+        throw err;
+      }
+
       lastError = timedOut
-        ? new Error('Request timed out after 8 seconds.')
+        ? new HttpFetchError(`Request timed out after ${timeoutMs} ms.`, 408, true)
         : err;
 
       if (attempt === 0) {
-        await sleep(450, externalSignal);
+        await sleep(baseRetryDelay, externalSignal);
         continue;
       }
     }
@@ -206,6 +302,12 @@ export function persistUnitPreference(unit: TemperatureUnit): void {
   }
 }
 
+const VALID_WEATHER_SOURCES = new Set<WeatherSourceId>([
+  'Open-Meteo',
+  'Open-Meteo ECMWF',
+  'wttr.in',
+]);
+
 export function readCachedWeather(placeId: string): WeatherBundle | null {
   try {
     const raw = localStorage.getItem(WEATHER_CACHE_KEY);
@@ -214,7 +316,7 @@ export function readCachedWeather(placeId: string): WeatherBundle | null {
     const entry = map[placeId];
     if (
       !entry ||
-      entry.source !== 'Open-Meteo' ||
+      !VALID_WEATHER_SOURCES.has(entry.source) ||
       typeof entry.fetchedAt !== 'number' ||
       !Number.isFinite(entry.fetchedAt) ||
       typeof entry.requestedLatitude !== 'number' ||
@@ -265,6 +367,27 @@ export function writeCachedWeather(bundle: WeatherBundle): void {
           delete map[k];
         });
     }
+    localStorage.setItem(WEATHER_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota limits
+  }
+}
+
+export function patchCachedWeatherAirQuality(
+  placeId: string,
+  fetchedAt: number,
+  airQuality: AirQualitySummary
+): void {
+  try {
+    const raw = localStorage.getItem(WEATHER_CACHE_KEY);
+    if (!raw) return;
+    const map = JSON.parse(raw) as Record<string, WeatherBundle>;
+    const existing = map[placeId];
+    if (!existing || existing.fetchedAt !== fetchedAt) return;
+    map[placeId] = {
+      ...existing,
+      airQuality,
+    };
     localStorage.setItem(WEATHER_CACHE_KEY, JSON.stringify(map));
   } catch {
     // Ignore storage quota limits
@@ -655,9 +778,10 @@ export async function searchPlaces(
   }
 }
 
-function validateAndParseForecast(
+export function validateAndParseForecast(
   data: Record<string, unknown>,
-  place: SavedPlace
+  place: SavedPlace,
+  source: WeatherSourceId = 'Open-Meteo'
 ): WeatherBundle {
   const providerLat = requireFiniteNumber(data.latitude, 'latitude');
   const providerLon = requireFiniteNumber(data.longitude, 'longitude');
@@ -667,13 +791,17 @@ function validateAndParseForecast(
     providerLon < -180 ||
     providerLon > 180
   ) {
-    throw new Error('Open-Meteo returned out-of-range coordinates.');
+    throw new HttpFetchError('Open-Meteo returned out-of-range coordinates.', 422, false);
   }
   const latDiff = Math.abs(providerLat - place.latitude);
   const rawLonDiff = Math.abs(providerLon - place.longitude);
   const lonDiff = Math.min(rawLonDiff, 360 - rawLonDiff);
   if (latDiff > 2.0 || lonDiff > 2.5) {
-    throw new Error('Open-Meteo returned coordinates mismatched with the requested location.');
+    throw new HttpFetchError(
+      'Open-Meteo returned coordinates mismatched with the requested location.',
+      422,
+      false
+    );
   }
 
   const currentRaw = data.current as Record<string, unknown> | undefined;
@@ -861,7 +989,7 @@ function validateAndParseForecast(
       elevation: gridElevation,
       timezone,
     },
-    source: 'Open-Meteo',
+    source,
     requestedLatitude: place.latitude,
     requestedLongitude: place.longitude,
     providerLatitude: providerLat,
@@ -892,14 +1020,261 @@ function validateAndParseForecast(
     yesterdayMaxCelsius: yesterdayDaily ? yesterdayDaily.tempMax : null,
     airQuality: null,
     fetchedAt: Date.now(),
+    usedFallback: source !== 'Open-Meteo',
+  };
+}
+
+function wwoToWmoCode(wwoRaw: number): number {
+  const code = Math.round(wwoRaw);
+  if (code === 113) return 0;
+  if (code === 116) return 2;
+  if (code === 119 || code === 122) return 3;
+  if (code === 143 || code === 248 || code === 260) return 45;
+  if (code === 176 || code === 263 || code === 266 || code === 293 || code === 296 || code === 353) {
+    return 61;
+  }
+  if (code === 299 || code === 302 || code === 305 || code === 308 || code === 356 || code === 359) {
+    return 65;
+  }
+  if (
+    code === 179 ||
+    code === 182 ||
+    code === 185 ||
+    code === 227 ||
+    code === 230 ||
+    code === 323 ||
+    code === 326 ||
+    code === 329 ||
+    code === 332 ||
+    code === 335 ||
+    code === 338 ||
+    code === 368 ||
+    code === 371 ||
+    code === 374 ||
+    code === 377
+  ) {
+    return 73;
+  }
+  if (code === 200 || code === 386 || code === 389 || code === 392 || code === 395) return 95;
+  return 2;
+}
+
+function parseWttrClockToIso(dateIso: string, rawTimeStr: unknown): string | null {
+  if (typeof rawTimeStr !== 'string') return null;
+  const m = rawTimeStr.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (!m) return null;
+  let hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ampm = m[3].toUpperCase();
+  if (ampm === 'PM' && hh < 12) hh += 12;
+  if (ampm === 'AM' && hh === 12) hh = 0;
+  return `${dateIso}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function validateAndParseWttrFallback(
+  data: Record<string, unknown>,
+  place: SavedPlace
+): WeatherBundle {
+  const curArr = Array.isArray(data.current_condition) ? data.current_condition : [];
+  const curRaw = curArr[0] as Record<string, unknown> | undefined;
+  const weatherArr = Array.isArray(data.weather) ? data.weather : [];
+  if (!curRaw || typeof curRaw !== 'object' || weatherArr.length === 0) {
+    throw new HttpFetchError('wttr.in response missing forecast data.', 422, false);
+  }
+
+  const areaArr = Array.isArray(data.nearest_area) ? data.nearest_area : [];
+  const area = areaArr[0] as Record<string, unknown> | undefined;
+  const providerLat = toFiniteNumber(area?.latitude) ?? place.latitude;
+  const providerLon = toFiniteNumber(area?.longitude) ?? place.longitude;
+
+  const latDiff = Math.abs(providerLat - place.latitude);
+  const lonDiff = Math.min(
+    Math.abs(providerLon - place.longitude),
+    360 - Math.abs(providerLon - place.longitude)
+  );
+  if (latDiff > 2.5 || lonDiff > 3.0) {
+    throw new HttpFetchError('wttr.in returned coordinates mismatched with location.', 422, false);
+  }
+
+  const currentTemp = requireFiniteNumber(curRaw.temp_C, 'wttr.temp_C');
+  const wwoCode = toFiniteNumber(curRaw.weatherCode) ?? 116;
+  const currentCode = wwoToWmoCode(wwoCode);
+
+  const nowDate = new Date();
+  const approxOffsetHours = Math.round(place.longitude / 15);
+  const utcOffsetSeconds = approxOffsetHours * 3600;
+  const localNow = new Date(nowDate.getTime() + utcOffsetSeconds * 1000);
+  const currentDateFallback = localNow.toISOString().slice(0, 10);
+  const currentHourNum = localNow.getUTCHours();
+
+  const daily: DailyForecast[] = [];
+  const rawHourlyPoints: HourlyPoint[] = [];
+
+  weatherArr.slice(0, 7).forEach((dayObj, idx) => {
+    if (!dayObj || typeof dayObj !== 'object') return;
+    const dRec = dayObj as Record<string, unknown>;
+    const dateStr =
+      typeof dRec.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dRec.date)
+        ? dRec.date
+        : currentDateFallback;
+    const tMax = requireFiniteNumber(dRec.maxtempC, `wttr.daily[${idx}].maxtempC`);
+    const tMin = requireFiniteNumber(dRec.mintempC, `wttr.daily[${idx}].mintempC`);
+    const astro = Array.isArray(dRec.astronomy) ? (dRec.astronomy[0] as Record<string, unknown>) : undefined;
+    const sunriseIso = parseWttrClockToIso(dateStr, astro?.sunrise);
+    const sunsetIso = parseWttrClockToIso(dateStr, astro?.sunset);
+
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const utcDate = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+
+    const slots = Array.isArray(dRec.hourly) ? (dRec.hourly as Array<Record<string, unknown>>) : [];
+    let dayMaxPrecipProb: number | null = null;
+    let dayPrecipSum = 0;
+    let dayWindMax = 0;
+    let representativeCode = currentCode;
+
+    slots.forEach((slot, sIdx) => {
+      if (!slot || typeof slot !== 'object') return;
+      const slotTemp = toFiniteNumber(slot.tempC);
+      if (slotTemp === null) return;
+      const slotHourRaw = toFiniteNumber(slot.time) ?? sIdx * 300;
+      const baseHour = Math.max(0, Math.min(21, Math.floor(slotHourRaw / 100)));
+      const chance = toFiniteNumber(slot.chanceofrain);
+      const precipMm = toFiniteNumber(slot.precipMM) ?? 0;
+      const wind = toFiniteNumber(slot.windspeedKmph);
+      const code = wwoToWmoCode(toFiniteNumber(slot.weatherCode) ?? wwoCode);
+      const cloud = toFiniteNumber(slot.cloudcover);
+      const feels = toFiniteNumber(slot.FeelsLikeC);
+      const hum = toFiniteNumber(slot.humidity);
+
+      if (chance !== null) {
+        dayMaxPrecipProb = dayMaxPrecipProb === null ? chance : Math.max(dayMaxPrecipProb, chance);
+      }
+      dayPrecipSum += Math.max(0, precipMm);
+      if (wind !== null) dayWindMax = Math.max(dayWindMax, wind);
+      if (sIdx === 4) representativeCode = code;
+
+      for (let step = 0; step < 3; step++) {
+        const h = baseHour + step;
+        if (h > 23) continue;
+        const iso = `${dateStr}T${String(h).padStart(2, '0')}:00`;
+        const isDay = sunriseIso && sunsetIso ? iso >= sunriseIso && iso <= sunsetIso : h >= 6 && h < 19;
+        rawHourlyPoints.push({
+          timeIso: iso,
+          hourLabel: `${String(h).padStart(2, '0')}:00`,
+          temperature: slotTemp,
+          apparentTemperature: feels,
+          humidity: hum,
+          precipitationProbability: chance,
+          precipitation: Math.round((precipMm / 3) * 10) / 10,
+          weatherCode: code,
+          cloudCover: cloud,
+          windSpeed: wind,
+          isDay,
+        });
+      }
+    });
+
+    daily.push({
+      dateIso: dateStr,
+      dayShort:
+        idx === 0
+          ? 'Bugün'
+          : new Intl.DateTimeFormat('tr-TR', { weekday: 'short', timeZone: 'UTC' }).format(utcDate),
+      dayFull:
+        idx === 0
+          ? 'Bugün'
+          : new Intl.DateTimeFormat('tr-TR', { weekday: 'long', timeZone: 'UTC' }).format(utcDate),
+      dateLabel: new Intl.DateTimeFormat('tr-TR', {
+        month: 'short',
+        day: 'numeric',
+        timeZone: 'UTC',
+      }).format(utcDate),
+      weatherCode: representativeCode,
+      tempMax: Math.max(tMax, tMin),
+      tempMin: Math.min(tMax, tMin),
+      apparentTempMax: null,
+      apparentTempMin: null,
+      precipitationProbMax: dayMaxPrecipProb,
+      precipitationSum: Math.round(dayPrecipSum * 10) / 10,
+      sunriseIso,
+      sunsetIso,
+      uvIndexMax: toFiniteNumber(dRec.uvIndex),
+      windSpeedMax: dayWindMax > 0 ? Math.round(dayWindMax) : null,
+    });
+  });
+
+  if (daily.length === 0 || rawHourlyPoints.length === 0) {
+    throw new HttpFetchError('wttr.in forecast missing daily/hourly entries.', 422, false);
+  }
+
+  const currentIso = `${daily[0].dateIso}T${String(currentHourNum).padStart(2, '0')}:00`;
+  let startIdx = rawHourlyPoints.findIndex((p) => p.timeIso >= currentIso);
+  if (startIdx < 0) startIdx = 0;
+
+  const hourly = rawHourlyPoints.slice(startIdx, startIdx + 24).map((pt, idx) => ({
+    ...pt,
+    hourLabel: idx === 0 ? 'Şimdi' : pt.hourLabel,
+  }));
+  if (hourly.length === 0) {
+    throw new HttpFetchError('wttr.in hourly slice empty.', 422, false);
+  }
+
+  const isDay =
+    daily[0].sunriseIso && daily[0].sunsetIso
+      ? currentIso >= daily[0].sunriseIso && currentIso <= daily[0].sunsetIso
+      : currentHourNum >= 6 && currentHourNum < 19;
+
+  return {
+    place: {
+      ...place,
+      timezone: place.timezone || 'UTC',
+    },
+    source: 'wttr.in',
+    requestedLatitude: place.latitude,
+    requestedLongitude: place.longitude,
+    providerLatitude: providerLat,
+    providerLongitude: providerLon,
+    timezone: place.timezone || 'UTC',
+    utcOffsetSeconds,
+    elevation: place.elevation ?? null,
+    current: {
+      temperature: currentTemp,
+      apparentTemperature: toFiniteNumber(curRaw.FeelsLikeC),
+      humidity: toFiniteNumber(curRaw.humidity),
+      precipitation: toFiniteNumber(curRaw.precipMM),
+      rain: toFiniteNumber(curRaw.precipMM),
+      showers: null,
+      snowfall: null,
+      cloudCover: toFiniteNumber(curRaw.cloudcover),
+      pressureMsl: toFiniteNumber(curRaw.pressure),
+      weatherCode: currentCode,
+      windSpeed: toFiniteNumber(curRaw.windspeedKmph),
+      windDirection: toFiniteNumber(curRaw.winddirDegree),
+      windGusts: null,
+      isDay,
+      timeIso: currentIso,
+    },
+    hourly,
+    daily,
+    yesterdayTempCelsius: null,
+    yesterdayMaxCelsius: null,
+    airQuality: null,
+    fetchedAt: Date.now(),
+    usedFallback: true,
+    fallbackReason: 'İkincil ücretsiz hava durumu kaynağı (wttr.in) kullanıldı.',
   };
 }
 
 export async function fetchAirQualitySummary(
   latitude: number,
   longitude: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  deps?: WeatherFetchDeps
 ): Promise<AirQualitySummary | null> {
+  if (!deps?.bypassCircuitBreaker && isEndpointCoolingDown('open-meteo-aqi')) {
+    return null;
+  }
+
   const params = new URLSearchParams({
     latitude: String(latitude),
     longitude: String(longitude),
@@ -909,7 +1284,11 @@ export async function fetchAirQualitySummary(
   const url = `https://air-quality-api.open-meteo.com/v1/air-quality?${params.toString()}`;
 
   try {
-    const data = await fetchJsonWithTimeoutAndRetry(url, signal);
+    const data = await fetchJsonWithTimeoutAndRetry(url, signal, {
+      ...deps,
+      timeoutMs: deps?.timeoutMs ?? 5500,
+    });
+    markEndpointSuccess('open-meteo-aqi');
     const cur = data.current as Record<string, unknown> | undefined;
     if (!cur || typeof cur !== 'object') return null;
     const europeanAqi = toFiniteNumber(cur.european_aqi);
@@ -926,36 +1305,20 @@ export async function fetchAirQualitySummary(
     };
   } catch (err) {
     if ((err as Error).name === 'AbortError') throw err;
-    logDiagnostic('weather', 'warn', 'Open-Meteo hava kalitesi (AQI) verisi alınamadı.');
+    markEndpointFailure('open-meteo-aqi');
+    logDiagnostic('weather', 'warn', 'Hava kalitesi (AQI) verisi arka planda alınamadı.');
     return null;
   }
 }
 
-export async function fetchWeatherForPlace(
-  place: SavedPlace,
-  signal?: AbortSignal,
-  bypassDedupe = false
-): Promise<WeatherBundle> {
-  if (
-    !Number.isFinite(place.latitude) ||
-    place.latitude < -90 ||
-    place.latitude > 90 ||
-    !Number.isFinite(place.longitude) ||
-    place.longitude < -180 ||
-    place.longitude > 180
-  ) {
-    throw new Error('Invalid location coordinates for weather request.');
-  }
-
-  const dedupeKey = `${place.latitude.toFixed(5)},${place.longitude.toFixed(5)}`;
-  const existing = !bypassDedupe && !signal ? inFlightWeatherRequests.get(dedupeKey) : undefined;
-  if (existing) {
-    return existing;
-  }
-
+export function buildOpenMeteoForecastUrl(
+  latitude: number,
+  longitude: number,
+  modelId?: string
+): string {
   const params = new URLSearchParams({
-    latitude: String(place.latitude),
-    longitude: String(place.longitude),
+    latitude: String(latitude),
+    longitude: String(longitude),
     current: [
       'temperature_2m',
       'relative_humidity_2m',
@@ -1002,44 +1365,146 @@ export async function fetchWeatherForPlace(
     wind_speed_unit: 'kmh',
     precipitation_unit: 'mm',
   });
+  if (modelId) {
+    params.set('models', modelId);
+  }
+  return `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
+}
 
-  const url = `https://api.open-meteo.com/v1/forecast?${params.toString()}`;
+export interface FetchWeatherOptions {
+  signal?: AbortSignal;
+  bypassDedupe?: boolean;
+  deps?: WeatherFetchDeps;
+  allowStaleFallback?: boolean;
+}
+
+export async function fetchWeatherForPlace(
+  place: SavedPlace,
+  signal?: AbortSignal,
+  bypassDedupe = false,
+  options?: Omit<FetchWeatherOptions, 'signal' | 'bypassDedupe'>
+): Promise<WeatherBundle> {
+  if (
+    !Number.isFinite(place.latitude) ||
+    place.latitude < -90 ||
+    place.latitude > 90 ||
+    !Number.isFinite(place.longitude) ||
+    place.longitude < -180 ||
+    place.longitude > 180
+  ) {
+    throw new HttpFetchError('Invalid location coordinates for weather request.', 400, false);
+  }
+
+  const dedupeKey = `${place.latitude.toFixed(5)},${place.longitude.toFixed(5)}`;
+  const useDedupe = !bypassDedupe && !signal && !options?.deps;
+  const existing = useDedupe ? inFlightWeatherRequests.get(dedupeKey) : undefined;
+  if (existing) {
+    return existing;
+  }
+
+  const deps = options?.deps;
+  const bypassCircuit = Boolean(deps?.bypassCircuitBreaker);
+  const primaryUrl = buildOpenMeteoForecastUrl(place.latitude, place.longitude);
+  const ecmwfUrl = buildOpenMeteoForecastUrl(place.latitude, place.longitude, 'ecmwf_ifs025');
+  const wttrUrl = `https://wttr.in/${place.latitude.toFixed(4)},${place.longitude.toFixed(4)}?format=j1`;
 
   const promise = (async () => {
     logDiagnostic(
       'weather',
       'info',
-      `Open-Meteo isteği gönderiliyor: ${place.latitude.toFixed(2)}, ${place.longitude.toFixed(2)} (${place.name})`
+      `Konum verisi çekiliyor: ${place.latitude.toFixed(2)}, ${place.longitude.toFixed(2)} (${place.name})`
     );
     const requestStartedMs = Date.now();
-    const [forecastResult, aqiResult] = await Promise.allSettled([
-      fetchJsonWithTimeoutAndRetry(url, signal),
-      fetchAirQualitySummary(place.latitude, place.longitude, signal),
-    ]);
+    let lastErr: unknown = null;
 
-    if (forecastResult.status === 'rejected') {
-      throw forecastResult.reason;
+    // Stage 1: Primary free API (Open-Meteo Best Match)
+    if (bypassCircuit || !isEndpointCoolingDown('open-meteo-forecast')) {
+      try {
+        const json = await fetchJsonWithTimeoutAndRetry(primaryUrl, signal, deps);
+        const bundle = validateAndParseForecast(json, place, 'Open-Meteo');
+        bundle.transferLatencyMs = Math.max(1, Date.now() - requestStartedMs);
+        markEndpointSuccess('open-meteo-forecast');
+        logDiagnostic(
+          'weather',
+          'info',
+          `Open-Meteo doğrulandı (${bundle.transferLatencyMs} ms): ${bundle.timezone}, ızgara ${bundle.providerLatitude.toFixed(2)},${bundle.providerLongitude.toFixed(2)}`
+        );
+        return bundle;
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        lastErr = err;
+        markEndpointFailure('open-meteo-forecast');
+        logDiagnostic(
+          'weather',
+          'warn',
+          'Birincil Open-Meteo akışı yanıt vermedi; yedek modele geçiliyor.',
+          err instanceof Error ? err.message : undefined
+        );
+      }
     }
 
-    const bundle = validateAndParseForecast(forecastResult.value, place);
-    bundle.transferLatencyMs = Math.max(1, Date.now() - requestStartedMs);
-    bundle.airQuality = aqiResult.status === 'fulfilled' ? aqiResult.value : null;
+    // Stage 2: Dedicated Open-Meteo ECMWF model endpoint fallback
+    if (bypassCircuit || !isEndpointCoolingDown('open-meteo-ecmwf')) {
+      try {
+        const json = await fetchJsonWithTimeoutAndRetry(ecmwfUrl, signal, deps);
+        const bundle = validateAndParseForecast(json, place, 'Open-Meteo ECMWF');
+        bundle.transferLatencyMs = Math.max(1, Date.now() - requestStartedMs);
+        bundle.usedFallback = true;
+        bundle.fallbackReason = 'Birincil akış geciktiği için ECMWF model yedeği kullanıldı.';
+        markEndpointSuccess('open-meteo-ecmwf');
+        return bundle;
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        lastErr = err;
+        markEndpointFailure('open-meteo-ecmwf');
+      }
+    }
 
-    logDiagnostic(
-      'weather',
-      'info',
-      `Open-Meteo doğrulandı (${bundle.transferLatencyMs} ms): ${bundle.timezone}, ızgara ${bundle.providerLatitude.toFixed(2)},${bundle.providerLongitude.toFixed(2)}`
-    );
-    return bundle;
+    // Stage 3: Independent CORS-friendly free API fallback (wttr.in)
+    if (bypassCircuit || !isEndpointCoolingDown('wttr-in')) {
+      try {
+        const json = await fetchJsonWithTimeoutAndRetry(wttrUrl, signal, deps);
+        const bundle = validateAndParseWttrFallback(json, place);
+        bundle.transferLatencyMs = Math.max(1, Date.now() - requestStartedMs);
+        markEndpointSuccess('wttr-in');
+        logDiagnostic(
+          'weather',
+          'info',
+          `İkincil ücretsiz kaynak (wttr.in) doğrulandı (${bundle.transferLatencyMs} ms)`
+        );
+        return bundle;
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
+        lastErr = err;
+        markEndpointFailure('wttr-in');
+      }
+    }
+
+    // Stage 4: Optional smart stale cache fallback
+    if (options?.allowStaleFallback) {
+      const stale = readCachedWeather(place.id);
+      if (stale) {
+        return {
+          ...stale,
+          isStale: true,
+          usedFallback: true,
+          fallbackReason: 'Canlı servisler yanıt vermediği için son doğrulanan önbellek gösteriliyor.',
+        };
+      }
+    }
+
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error('Tüm ücretsiz hava durumu kaynakları şu an yanıt vermiyor.');
   })();
 
-  if (!bypassDedupe && !signal) {
+  if (useDedupe) {
     inFlightWeatherRequests.set(dedupeKey, promise);
   }
   try {
     return await promise;
   } finally {
-    if (inFlightWeatherRequests.get(dedupeKey) === promise) {
+    if (useDedupe && inFlightWeatherRequests.get(dedupeKey) === promise) {
       inFlightWeatherRequests.delete(dedupeKey);
     }
   }
